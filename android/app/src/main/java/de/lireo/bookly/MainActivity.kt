@@ -1,0 +1,304 @@
+package de.lireo.bookly
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var offlineContainer: LinearLayout
+    private lateinit var updateManager: UpdateManager
+
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var isImmersive = false
+    private var lastBackPressMs = 0L
+
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            fileChooserCallback?.onReceiveValue(uris)
+            fileChooserCallback = null
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        rootContainer = findViewById(R.id.root_container)
+        webView = findViewById(R.id.webview)
+        progressBar = findViewById(R.id.page_progress)
+        fullscreenContainer = findViewById(R.id.fullscreen_container)
+        offlineContainer = findViewById(R.id.offline_container)
+
+        findViewById<MaterialButton>(R.id.btn_retry).setOnClickListener {
+            offlineContainer.visibility = View.GONE
+            webView.reload()
+        }
+
+        setupEdgeToEdgeInsets()
+        applySystemBars("#F5F1E8", isDark = false)
+
+        updateManager = UpdateManager(this, lifecycleScope)
+
+        configureWebView()
+        setupBackHandling()
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState)
+        } else {
+            webView.loadUrl(resolveStartUrl(intent))
+        }
+
+        updateManager.checkForUpdates(manual = false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val url = resolveStartUrl(intent)
+        if (url != BuildConfig.BOOKLY_BASE_URL) {
+            webView.loadUrl(url)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
+        updateManager.onResumeAfterPermissionCheck()
+    }
+
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        webView.onPause()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onDestroy() {
+        CookieManager.getInstance().flush()
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private fun resolveStartUrl(intent: Intent?): String {
+        val data = intent?.data
+        if (data != null && data.host.equals("lireo.de", ignoreCase = true) &&
+            (data.path?.startsWith("/bookly") == true)
+        ) {
+            return data.toString()
+        }
+        return BuildConfig.BOOKLY_BASE_URL
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            allowFileAccess = false
+            allowContentAccess = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = false
+            displayZoomControls = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mediaPlaybackRequiresUserGesture = false
+            userAgentString = "$userAgentString BooklyAndroid/${BuildConfig.VERSION_NAME}"
+        }
+
+        webView.addJavascriptInterface(
+            WebAppBridge(
+                onSetSystemBars = { colorHex, isDark ->
+                    runOnUiThread { applySystemBars(colorHex, isDark) }
+                },
+                onSetImmersive = { enabled ->
+                    runOnUiThread { applyImmersiveMode(enabled) }
+                },
+                onCheckUpdates = {
+                    runOnUiThread { updateManager.checkForUpdates(manual = true) }
+                },
+                onOpenPdf = { url, title ->
+                    runOnUiThread { openPdfNatively(url, title) }
+                }
+            ),
+            "BooklyAndroid"
+        )
+
+        webView.webViewClient = BooklyWebViewClient(
+            context = this,
+            onPageLoaded = {
+                offlineContainer.visibility = View.GONE
+            },
+            onMainFrameError = {
+                offlineContainer.visibility = View.VISIBLE
+            }
+        )
+
+        webView.webChromeClient = BooklyChromeClient(
+            onProgressChangedCallback = { progress ->
+                if (progress in 1..99) {
+                    progressBar.visibility = View.VISIBLE
+                    progressBar.progress = progress
+                } else {
+                    progressBar.visibility = View.GONE
+                }
+            },
+            onFileChooserRequested = { callback, intent ->
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = callback
+                try {
+                    fileChooserLauncher.launch(intent)
+                } catch (_: Exception) {
+                    fileChooserCallback = null
+                    callback.onReceiveValue(null)
+                }
+            },
+            onEnterFullscreen = { view, callback ->
+                customView = view
+                customViewCallback = callback
+                fullscreenContainer.removeAllViews()
+                fullscreenContainer.addView(view)
+                fullscreenContainer.visibility = View.VISIBLE
+                applyImmersiveMode(true)
+            },
+            onExitFullscreen = {
+                fullscreenContainer.removeAllViews()
+                fullscreenContainer.visibility = View.GONE
+                customViewCallback?.onCustomViewHidden()
+                customView = null
+                customViewCallback = null
+                applyImmersiveMode(false)
+            }
+        )
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            DownloadHelper.enqueueAuthenticatedDownload(
+                context = this,
+                url = url,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType
+            )
+        }
+    }
+
+    private fun openPdfNatively(url: String, title: String) {
+        Toast.makeText(this, R.string.pdf_loading, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            try {
+                DownloadHelper.downloadAndOpenPdf(this@MainActivity, url, title)
+            } catch (_: Exception) {
+                Toast.makeText(this@MainActivity, R.string.pdf_open_error, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun setupEdgeToEdgeInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            if (isImmersive) {
+                view.setPadding(0, 0, 0, 0)
+            } else {
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+                )
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            insets
+        }
+    }
+
+    private fun applySystemBars(colorHex: String, isDark: Boolean) {
+        val color = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#F5F1E8"))
+        rootContainer.setBackgroundColor(color)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
+    }
+
+    private fun applyImmersiveMode(enabled: Boolean) {
+        isImmersive = enabled
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
+    }
+
+    private fun setupBackHandling() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (customView != null) {
+                    customViewCallback?.onCustomViewHidden()
+                    return
+                }
+                webView.evaluateJavascript(
+                    "(function(){ return typeof window.__booklyHandleBack === 'function' && window.__booklyHandleBack(); })()"
+                ) { result ->
+                    if (result == "true") return@evaluateJavascript
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (now - lastBackPressMs < 2000L) {
+                            finish()
+                        } else {
+                            lastBackPressMs = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                R.string.press_back_again,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            }
+        })
+    }
+}

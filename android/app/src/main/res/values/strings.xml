@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bookly</string>
+    <string name="offline_title">Keine Verbindung zu Bookly</string>
+    <string name="offline_message">Bitte prüfe deine Internetverbindung und versuche es erneut.</string>
+    <string name="offline_retry">Erneut versuchen</string>
+    <string name="press_back_again">Zum Beenden erneut drücken</string>
+    <string name="update_available_title">Neue Bookly-Version verfügbar</string>
+    <string name="update_now">Jetzt aktualisieren</string>
+    <string name="update_later">Später</string>
+    <string name="update_up_to_date">Bookly ist auf dem neuesten Stand (v%1$s).</string>
+    <string name="update_check_failed">Update-Prüfung fehlgeschlagen. Bitte später erneut versuchen.</string>
+    <string name="update_downloading">Update wird heruntergeladen…</string>
+    <string name="update_verifying">Prüfsumme wird verifiziert…</string>
+    <string name="update_hash_mismatch">Sicherheitsprüfung fehlgeschlagen (Prüfsumme stimmt nicht überein).</string>
+    <string name="update_download_failed">Download fehlgeschlagen: %1$s</string>
+    <string name="update_permission_title">App-Installation erlauben</string>
+    <string name="update_permission_message">Damit Bookly Updates direkt installieren kann, erlaube bitte einmalig die Installation aus dieser Quelle.</string>
+    <string name="update_open_settings">Einstellungen öffnen</string>
+    <string name="download_started">Download gestartet…</string>
+    <string name="pdf_loading">PDF wird vorbereitet…</string>
+    <string name="pdf_open_error">PDF konnte nicht geöffnet werden.</string>
+    <string name="pdf_no_viewer">Kein PDF-Viewer auf diesem Gerät gefunden.</string>
+</resources>

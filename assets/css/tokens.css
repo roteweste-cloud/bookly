@@ -1,0 +1,200 @@
+/* ==========================================================================
+   Bookly – Privates Lesezimmer: Selbst gehostete Schriften & Design-Tokens
+   ========================================================================== */
+
+@font-face {
+    font-family: 'Literata';
+    src: url('../fonts/literata-regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Literata';
+    src: url('../fonts/literata-italic.woff2') format('woff2');
+    font-weight: 400;
+    font-style: italic;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Literata';
+    src: url('../fonts/literata-bold.woff2') format('woff2');
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'EB Garamond';
+    src: url('../fonts/eb-garamond-regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'EB Garamond';
+    src: url('../fonts/eb-garamond-italic.woff2') format('woff2');
+    font-weight: 400;
+    font-style: italic;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'EB Garamond';
+    src: url('../fonts/eb-garamond-bold.woff2') format('woff2');
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'Source Serif 4';
+    src: url('../fonts/source-serif-4-regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Source Serif 4';
+    src: url('../fonts/source-serif-4-italic.woff2') format('woff2');
+    font-weight: 400;
+    font-style: italic;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Source Serif 4';
+    src: url('../fonts/source-serif-4-bold.woff2') format('woff2');
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'Inter';
+    src: url('../fonts/inter-regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Inter';
+    src: url('../fonts/inter-medium.woff2') format('woff2');
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'Inter';
+    src: url('../fonts/inter-semibold.woff2') format('woff2');
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'JetBrains Mono';
+    src: url('../fonts/jetbrains-mono-regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+
+:root {
+    --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-serif: 'Literata', Georgia, 'Iowan Old Style', serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Standard: Warmes Naturpapier (Editorial / Privater Lesesalon) */
+    --bg: #F5F1E8;
+    --bg-subtle: #EDE7DB;
+    --surface: #FAF7F1;
+    --surface-elevated: #FDFBF7;
+    --border: #E4DDD0;
+    --border-strong: #D3C9B8;
+    --ink: #26231E;
+    --ink-muted: #6B6459;
+    --ink-faint: #988F82;
+    --accent: #8C4A32;
+    --accent-hover: #733B27;
+    --accent-soft: rgba(140, 74, 50, 0.10);
+    --brass: #B08B4F;
+    --brass-soft: rgba(176, 139, 79, 0.16);
+    --shelf-wood: #E7DEC9;
+    --shelf-edge: #D2C4AB;
+    --shelf-shadow: rgba(54, 42, 28, 0.14);
+    --page-edge: #F4EFE4;
+    --page-edge-line: #D8CEBC;
+    --sage: #4F6B5A;
+    --sage-soft: rgba(79, 107, 90, 0.12);
+    --danger: #A63A3A;
+    --shadow-sm: 0 2px 8px rgba(38, 35, 30, 0.05);
+    --shadow-md: 0 12px 32px rgba(38, 35, 30, 0.11);
+    --shadow-book: 0 14px 26px -6px rgba(38, 35, 30, 0.26), 0 4px 10px rgba(38, 35, 30, 0.12);
+    --cover-filter: none;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+
+    /* Markierungsfarben (klar sichtbar & papierharmonisch) */
+    --hl-sand: rgba(236, 206, 114, 0.62);
+    --hl-sage: rgba(164, 204, 171, 0.58);
+    --hl-rose: rgba(229, 172, 166, 0.58);
+    --hl-mist: rgba(164, 198, 224, 0.58);
+    --hl-sand-ink: #A37B18;
+    --hl-sage-ink: #3E6B48;
+    --hl-rose-ink: #A14A44;
+    --hl-mist-ink: #3E6D91;
+}
+
+html[data-ui-theme="dark"] {
+    --bg: #171614;
+    --bg-subtle: #1D1B18;
+    --surface: #201E1B;
+    --surface-elevated: #282521;
+    --border: #322E29;
+    --border-strong: #433E37;
+    --ink: #DDD7CC;
+    --ink-muted: #9E9689;
+    --ink-faint: #756E63;
+    --accent: #C97D5D;
+    --accent-hover: #D98E6F;
+    --accent-soft: rgba(201, 125, 93, 0.16);
+    --brass: #C8A464;
+    --brass-soft: rgba(200, 164, 100, 0.16);
+    --shelf-wood: #28241F;
+    --shelf-edge: #3B352D;
+    --shelf-shadow: rgba(0, 0, 0, 0.45);
+    --page-edge: #D7CFC2;
+    --page-edge-line: #9D9487;
+    --sage: #7DA08A;
+    --sage-soft: rgba(125, 160, 138, 0.16);
+    --danger: #D46B6B;
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-book: 0 14px 30px -4px rgba(0, 0, 0, 0.55);
+    --cover-filter: brightness(0.88);
+}
+
+*, *::before, *::after {
+    box-sizing: border-box;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+}
+
+button, input, select, textarea {
+    font: inherit;
+    color: inherit;
+}
+
+a {
+    color: var(--accent);
+}

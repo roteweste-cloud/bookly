@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Bookly" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/bookly_accent</item>
+        <item name="android:windowBackground">@color/bookly_paper</item>
+    </style>
+
+    <style name="Theme.Bookly.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/bookly_paper</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.Bookly</item>
+    </style>
+</resources>

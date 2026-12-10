@@ -1,0 +1,228 @@
+name: Bookly Deploy & Android Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: 'Optionale Versionsnummer (z. B. 1.2.0), leer = automatisch aus VERSION + Run-Nummer'
+        required: false
+        type: string
+      skip_web_deploy:
+        description: 'Website-SSH-Deploy überspringen (nur Android-APK bauen & releasen)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: bookly-release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: PHP-Tests & Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PHP 8.3 einrichten
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: sqlite3, pdo_sqlite, mbstring, gd, xml, dom, zip
+
+      - name: Automatisierte PHP-Tests ausführen
+        run: php tests/run_tests.php
+
+      - name: PHP-Syntax prüfen
+        run: |
+          while IFS= read -r f; do
+            php -l "$f" >/dev/null
+          done < <(find . -maxdepth 4 -name '*.php' -not -path './tests/*' -not -path './router.php')
+
+  deploy-web:
+    name: Website auf lireo.de/bookly deployen
+    needs: test
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_web_deploy == true) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: SSH-Key vorbereiten
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Web-Paket schnüren & hochladen
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_DEST: ${{ secrets.DEPLOY_DEST }}
+        run: |
+          set -euo pipefail
+          PORT="${SSH_PORT:-22}"
+          SSH_OPTS=(-p "$PORT" -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20)
+          tar -czf /tmp/bookly.tgz \
+            --exclude='./.git' \
+            --exclude='./.github' \
+            --exclude='./.gitignore' \
+            --exclude='./android' \
+            --exclude='./VERSION' \
+            --exclude='./README.md' \
+            --exclude='./tests' \
+            --exclude='./scripts' \
+            --exclude='./router.php' \
+            --exclude='./config.php' \
+            --exclude='./storage/bookly.sqlite' \
+            --exclude='./storage/bookly.sqlite-*' \
+            --exclude='./storage/books' \
+            --exclude='./storage/covers' \
+            --exclude='./storage/tmp' \
+            .
+          scp -P "$PORT" -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -q /tmp/bookly.tgz "${SSH_USER}@${SSH_HOST}:bookly-release.tgz"
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "set -e
+            PARENT=\$(dirname '$DEPLOY_DEST')
+            test -d \"\$PARENT\" || { echo \"FEHLER: Basisordner \$PARENT fehlt\" >&2; rm -f ~/bookly-release.tgz; exit 1; }
+            mkdir -p '$DEPLOY_DEST' && cd '$DEPLOY_DEST'
+            rm -rf assets
+            tar -xzf ~/bookly-release.tgz --no-same-owner
+            rm -f ~/bookly-release.tgz
+            mkdir -p storage/books storage/covers storage/tmp"
+
+      - name: Live-Prüfung (HTTP 200 / API / 403-Schutz)
+        run: |
+          set -euo pipefail
+          URL_BASE="https://lireo.de/bookly"
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' -L "${URL_BASE}/")"
+          echo "${URL_BASE}/ -> HTTP ${CODE}"
+          [ "$CODE" = "200" ]
+
+          API_RESP="$(curl -s -w '\n%{http_code}' -L "${URL_BASE}/api/auth/status")"
+          API_CODE="$(printf '%s\n' "$API_RESP" | tail -n 1)"
+          API_BODY="$(printf '%s\n' "$API_RESP" | sed '$d')"
+          echo "${URL_BASE}/api/auth/status -> HTTP ${API_CODE}"
+          [ "$API_CODE" = "200" ] && printf '%s' "$API_BODY" | grep -q '"csrf_token"'
+
+          STORAGE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -L "${URL_BASE}/storage/bookly.sqlite")"
+          echo "storage -> HTTP ${STORAGE_CODE}"
+          [ "$STORAGE_CODE" = "403" ]
+
+          APP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -L "${URL_BASE}/app/Bootstrap.php")"
+          echo "app -> HTTP ${APP_CODE}"
+          [ "$APP_CODE" = "403" ]
+
+  build-and-release-android:
+    name: Android-APK bauen & auf bookly-releases veröffentlichen
+    needs: [test, deploy-web]
+    if: ${{ always() && needs.test.result == 'success' && (needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Version berechnen
+        id: ver
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override || '' }}
+        run: |
+          BASE_VER="$(tr -d '[:space:]' < VERSION)"
+          RUN_NUM="${{ github.run_number }}"
+          if [ -n "$VERSION_OVERRIDE" ]; then
+            VER_NAME="$VERSION_OVERRIDE"
+          else
+            VER_NAME="${BASE_VER}.${RUN_NUM}"
+          fi
+          VER_CODE="$((10000 + RUN_NUM))"
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Baue Bookly v${VER_NAME} (versionCode=${VER_CODE})"
+
+      - name: JDK 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle 8.11.1 einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Release-Keystore dekodieren
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+
+      - name: Signierte Release-APK bauen
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease \
+            -PversionCode=${{ steps.ver.outputs.version_code }} \
+            -PversionName=${{ steps.ver.outputs.version_name }} \
+            --no-daemon
+
+      - name: Release-Artefakte & release-meta.json erzeugen
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER_NAME="${{ steps.ver.outputs.version_name }}"
+          VER_CODE="${{ steps.ver.outputs.version_code }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          APK_NAME="bookly-${TAG}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+          SHA256="$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')"
+          NOTES="$(git log -n 5 --pretty=format:'- %s' | tr -d '\r')"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          APK_URL="https://github.com/roteweste-cloud/bookly-releases/releases/download/${TAG}/${APK_NAME}"
+
+          python3 - "$VER_CODE" "$VER_NAME" "$TAG" "$APK_NAME" "$APK_URL" "$SHA256" "$PUBLISHED_AT" "$NOTES" <<'PY' > dist/release-meta.json
+          import json, sys
+          data = {
+              "versionCode": int(sys.argv[1]),
+              "versionName": sys.argv[2],
+              "tag": sys.argv[3],
+              "apkName": sys.argv[4],
+              "apkUrl": sys.argv[5],
+              "sha256": sys.argv[6],
+              "publishedAt": sys.argv[7],
+              "notes": sys.argv[8],
+          }
+          print(json.dumps(data, ensure_ascii=False, indent=2))
+          PY
+
+          cat dist/release-meta.json
+          printf '%s\n' "$NOTES" > dist/notes.txt
+
+      - name: GitHub Release auf roteweste-cloud/bookly-releases veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          APK_NAME="bookly-${TAG}.apk"
+          if gh release view "$TAG" --repo roteweste-cloud/bookly-releases >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${APK_NAME}" dist/release-meta.json --repo roteweste-cloud/bookly-releases --clobber
+          else
+            gh release create "$TAG" "dist/${APK_NAME}" dist/release-meta.json \
+              --repo roteweste-cloud/bookly-releases \
+              --title "Bookly ${TAG}" \
+              --notes-file dist/notes.txt \
+              --latest
+          fi

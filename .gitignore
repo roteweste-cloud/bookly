@@ -1,0 +1,23 @@
+/config.php
+/scripts/zugang.txt
+/storage/bookly.sqlite
+/storage/bookly.sqlite-*
+/storage/books/
+/storage/covers/
+/storage/tmp/
+/storage/logs/
+.DS_Store
+Thumbs.db
+
+# Android / Gradle / Signing
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab
+

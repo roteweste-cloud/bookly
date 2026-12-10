@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="18"
+        android:translateY="18"
+        android:scaleX="0.5625"
+        android:scaleY="0.5625">
+        <!-- Buchkörper -->
+        <path
+            android:fillColor="#FAF6EE"
+            android:pathData="M32,22h64c3.31,0 6,2.69 6,6v72c0,3.31 -2.69,6 -6,6H32c-3.31,0 -6,-2.69 -6,-6V28c0,-3.31 2.69,-6 6,-6z" />
+        <!-- Buchrücken -->
+        <path
+            android:fillColor="#E6DDD0"
+            android:pathData="M30,22h4c2.21,0 4,1.79 4,4v76c0,2.21 -1.79,4 -4,4h-4c-2.21,0 -4,-1.79 -4,-4V26c0,-2.21 1.79,-4 4,-4z" />
+        <!-- Titelzeile -->
+        <path
+            android:strokeColor="#8C4A32"
+            android:strokeWidth="4"
+            android:strokeLineCap="round"
+            android:pathData="M48,46L88,46" />
+        <!-- Unterzeile 1 -->
+        <path
+            android:strokeColor="#C5B9A7"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:pathData="M48,60L82,60" />
+        <!-- Unterzeile 2 -->
+        <path
+            android:strokeColor="#C5B9A7"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:pathData="M48,72L76,72" />
+        <!-- Lesezeichen -->
+        <path
+            android:fillColor="#8C4A32"
+            android:pathData="M74,84v24l7,-5l7,5V84z" />
+    </group>
+</vector>

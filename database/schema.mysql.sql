@@ -109,9 +109,14 @@ CREATE TABLE IF NOT EXISTS user_book_state (
     char_offset INT NOT NULL DEFAULT 0,
     pdf_page INT NOT NULL DEFAULT 1,
     progress DOUBLE NOT NULL DEFAULT 0.0,
+    max_chapter_index INT NOT NULL DEFAULT 0,
+    max_char_offset INT NOT NULL DEFAULT 0,
+    max_pdf_page INT NOT NULL DEFAULT 1,
+    max_progress DOUBLE NOT NULL DEFAULT 0.0,
     last_read_at DATETIME NULL,
     started_at DATETIME NULL,
     finished_at DATETIME NULL,
+    reflection TEXT NOT NULL,
     updated_at DATETIME NOT NULL,
     PRIMARY KEY (user_id, book_id),
     INDEX idx_user_book_state_recent (user_id, last_read_at),
@@ -137,4 +142,61 @@ CREATE TABLE IF NOT EXISTS highlights (
     INDEX idx_highlights_user_book (user_id, book_id, chapter_index),
     CONSTRAINT fk_hl_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT fk_hl_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    book_id INT NOT NULL,
+    chapter_index INT NOT NULL DEFAULT 0,
+    char_offset INT NOT NULL DEFAULT 0,
+    label VARCHAR(160) NOT NULL DEFAULT '',
+    excerpt VARCHAR(280) NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    INDEX idx_bookmarks_user_book (user_id, book_id, chapter_index),
+    CONSTRAINT fk_bm_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_bm_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS reading_sessions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    book_id INT NOT NULL,
+    date_key VARCHAR(10) NOT NULL,
+    duration_sec INT NOT NULL DEFAULT 0,
+    words_read INT NOT NULL DEFAULT 0,
+    wpm INT NOT NULL DEFAULT 0,
+    started_at DATETIME NOT NULL,
+    ended_at DATETIME NOT NULL,
+    INDEX idx_reading_sessions_user_date (user_id, date_key),
+    INDEX idx_reading_sessions_user_book (user_id, book_id),
+    CONSTRAINT fk_rs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_rs_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS book_feedback (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    book_id INT NOT NULL,
+    overall_rating TINYINT NOT NULL DEFAULT 0,
+    would_read_similar TINYINT NOT NULL DEFAULT 0,
+    pacing_pref VARCHAR(20) NOT NULL DEFAULT 'just_right',
+    writing_style_rating TINYINT NOT NULL DEFAULT 0,
+    characters_rating TINYINT NOT NULL DEFAULT 0,
+    plot_rating TINYINT NOT NULL DEFAULT 0,
+    atmosphere_rating TINYINT NOT NULL DEFAULT 0,
+    ending_rating TINYINT NOT NULL DEFAULT 0,
+    emotional_impact TINYINT NOT NULL DEFAULT 0,
+    tone_tags_json TEXT NOT NULL,
+    loved_elements_json TEXT NOT NULL,
+    disliked_elements_json TEXT NOT NULL,
+    favorite_moment TEXT NOT NULL,
+    wish_for_next TEXT NOT NULL,
+    general_notes TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE KEY uq_book_feedback_user_book (user_id, book_id),
+    INDEX idx_book_feedback_user (user_id, updated_at),
+    CONSTRAINT fk_fb_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_fb_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

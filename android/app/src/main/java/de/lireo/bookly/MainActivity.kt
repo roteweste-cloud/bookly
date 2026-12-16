@@ -2,10 +2,14 @@ package de.lireo.bookly
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -36,11 +40,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var offlineContainer: LinearLayout
     private lateinit var updateManager: UpdateManager
+    private lateinit var autoBrightness: AmbientBrightnessController
+    private var systemNight = false
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isImmersive = false
+    private var volumeKeyPagingEnabled = false
     private var lastBackPressMs = 0L
 
     private val fileChooserLauncher =
@@ -65,13 +72,18 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<MaterialButton>(R.id.btn_retry).setOnClickListener {
             offlineContainer.visibility = View.GONE
+            autoBrightness.setEnabled(false)
             webView.reload()
         }
 
         setupEdgeToEdgeInsets()
-        applySystemBars("#F5F1E8", isDark = false)
+        systemNight = isNight(resources.configuration)
+        val startColor = if (systemNight) "#171614" else "#F5F1E8"
+        applySystemBars(startColor, isDark = systemNight)
+        webView.setBackgroundColor(Color.parseColor(startColor))
 
         updateManager = UpdateManager(this, lifecycleScope)
+        autoBrightness = AmbientBrightnessController(this)
 
         configureWebView()
         setupBackHandling()
@@ -97,11 +109,33 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        autoBrightness.onResume()
         updateManager.onResumeAfterPermissionCheck()
     }
 
+    // uiMode steht in configChanges: Hell/Dunkel-Wechsel ohne Neustart an die Seite melden.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val night = isNight(newConfig)
+        if (night == systemNight) return
+        systemNight = night
+        webView.setBackgroundColor(Color.parseColor(if (night) "#171614" else "#F5F1E8"))
+        webView.evaluateJavascript(
+            "(function(){ if (typeof window.__booklySystemThemeChanged === 'function') window.__booklySystemThemeChanged(); })()",
+            null
+        )
+    }
+
+    private fun isNight(config: Configuration): Boolean =
+        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
     override fun onPause() {
+        webView.evaluateJavascript(
+            "(function(){ if (typeof window.__booklyFlushProgress === 'function') window.__booklyFlushProgress(true); })()",
+            null
+        )
         CookieManager.getInstance().flush()
+        autoBrightness.onPause()
         webView.onPause()
         super.onPause()
     }
@@ -162,7 +196,34 @@ class MainActivity : AppCompatActivity() {
                 },
                 onOpenPdf = { url, title ->
                     runOnUiThread { openPdfNatively(url, title) }
-                }
+                },
+                onSetVolumeKeyPaging = { enabled ->
+                    volumeKeyPagingEnabled = enabled
+                },
+                onSetKeepScreenOn = { enabled ->
+                    runOnUiThread {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                },
+                onHapticTick = { strength ->
+                    runOnUiThread {
+                        val code = if (strength > 0) {
+                            HapticFeedbackConstants.CONTEXT_CLICK
+                        } else {
+                            HapticFeedbackConstants.CLOCK_TICK
+                        }
+                        webView.performHapticFeedback(code)
+                    }
+                },
+                onSetAutoBrightness = { enabled ->
+                    runOnUiThread { autoBrightness.setEnabled(enabled) }
+                },
+                lightSensorAvailable = { autoBrightness.hasSensor },
+                systemDark = { isNight(resources.configuration) }
             ),
             "BooklyAndroid"
         )
@@ -269,6 +330,23 @@ class MainActivity : AppCompatActivity() {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
         ViewCompat.requestApplyInsets(rootContainer)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (volumeKeyPagingEnabled) {
+            val code = event.keyCode
+            if (code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_UP) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val dir = if (code == KeyEvent.KEYCODE_VOLUME_DOWN) "next" else "prev"
+                    webView.evaluateJavascript(
+                        "(function(){ if (typeof window.__booklyVolumeKey === 'function') window.__booklyVolumeKey('$dir'); })()",
+                        null
+                    )
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun setupBackHandling() {

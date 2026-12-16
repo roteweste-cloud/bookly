@@ -2,32 +2,15 @@ import { api, apiUrl, esc, state, toast } from './api.js';
 import { renderLibrary } from './library.js';
 import { renderAdmin } from './admin.js';
 import { renderReader, destroyReader } from './reader.js';
+import { renderCommonplaceBook, renderReadingJournal } from './commonplace.js';
+import { renderStyleProfile } from './style-profile.js';
+import { flushOfflineSyncQueue } from './offline.js';
+import { applyUiMode, getUiMode, nextUiMode, setUiMode, UI_MODE_META } from './theme.js';
 
 const appEl = document.getElementById('app');
 
 export function navigate(route) {
     window.location.hash = route;
-}
-
-export function applyUiTheme(theme) {
-    const t = theme === 'dark' ? 'dark' : 'light';
-    const color = t === 'dark' ? '#171614' : '#F5F1E8';
-    document.documentElement.setAttribute('data-ui-theme', t);
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', color);
-    try { window.BooklyAndroid?.setSystemBars?.(color, t === 'dark'); } catch { /* silent */ }
-}
-
-export async function toggleUiTheme() {
-    const current = document.documentElement.getAttribute('data-ui-theme') === 'dark' ? 'dark' : 'light';
-    const next = current === 'dark' ? 'light' : 'dark';
-    applyUiTheme(next);
-    if (state.user) {
-        state.user.preferences = { ...(state.user.preferences || {}), ui_theme: next };
-        try {
-            await api('/api/user/preferences', { method: 'PUT', body: { ui_theme: next } });
-        } catch { /* silent */ }
-    }
 }
 
 function splitBrandName(siteName) {
@@ -40,13 +23,14 @@ function splitBrandName(siteName) {
 }
 
 export function renderBrandEmblem(sizeClass = '') {
-    return `<span class="brand-emblem ${sizeClass}"><img src="${apiUrl('/assets/images/bookly-emblem.jpg')}" alt="Bookly"></span>`;
+    return `<span class="brand-emblem ${sizeClass}"><img src="${apiUrl('/assets/icons/bookly-icon.svg')}" alt="Bookly"></span>`;
 }
 
 export function renderTopbar({ active = 'library', searchValue = '', onSearch = null, onAddBook = null } = {}) {
     const u = state.user;
-    const isDark = document.documentElement.getAttribute('data-ui-theme') === 'dark';
+    const uiMode = UI_MODE_META[getUiMode()];
     const brand = splitBrandName(state.siteName);
+    const appVersion = window.BooklyAndroid ? (window.BooklyAndroid.getAppVersion?.() || '') : '';
     return `
         <header class="topbar">
             <div class="topbar-accent-line"></div>
@@ -65,56 +49,154 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                     </div>
                 ` : '<div style="flex:1"></div>'}
                 <div class="topbar-actions">
-                    ${onAddBook && (u.can_upload || u.role === 'admin') ? `
-                        <button class="btn btn-primary btn-sm" id="btn-add-book">+ Buch hinzufügen</button>
+                    ${onSearch ? `
+                        <button class="btn btn-ghost btn-icon topbar-mobile-only" id="btn-mobile-search" title="Suchen" aria-label="Suchen">⌕</button>
                     ` : ''}
+                    ${onAddBook && (u.can_upload || u.role === 'admin') ? `
+                        <button class="btn btn-primary btn-sm" id="btn-add-book">
+                            <span class="btn-label-full">+ Buch hinzufügen</span>
+                            <span class="btn-label-short">+ Buch</span>
+                        </button>
+                    ` : ''}
+                    <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'notes' ? 'active' : ''}" id="btn-nav-notes" title="Alle Zitate & Gedanken">
+                        Notizbuch
+                    </button>
+                    <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'journal' ? 'active' : ''}" id="btn-nav-journal" title="Lese-Tagebuch & Rhythmus">
+                        Tagebuch
+                    </button>
+                    <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'style' ? 'active' : ''}" id="btn-nav-style" title="Mein Stil, Empfehlungen & Geschmacksprofil">
+                        Mein Stil
+                    </button>
                     ${u.role === 'admin' ? `
-                        <button class="btn btn-ghost btn-sm ${active === 'admin' ? 'active' : ''}" id="btn-nav-admin">
+                        <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'admin' ? 'active' : ''}" id="btn-nav-admin">
                             ${active === 'admin' ? '← Bibliothek' : 'Verwaltung'}
                         </button>
                     ` : ''}
                     ${window.BooklyAndroid ? `
-                        <button class="btn btn-ghost btn-sm" id="btn-app-update" title="Nach App-Update suchen">
-                            v${esc(window.BooklyAndroid.getAppVersion?.() || '')}
+                        <button class="btn btn-ghost btn-sm topbar-desktop-only" id="btn-app-update" title="Nach App-Update suchen">
+                            v${esc(appVersion)}
                         </button>
                     ` : ''}
-                    <button class="btn btn-ghost btn-icon" id="btn-toggle-theme" title="Hell/Dunkel umschalten">
-                        ${isDark ? '☀' : '☾'}
+                    <button class="btn btn-ghost btn-icon" id="btn-toggle-theme" title="Design: ${uiMode.label}" aria-label="Design: ${uiMode.label}">
+                        ${uiMode.icon}
                     </button>
-                    <button class="btn btn-ghost btn-sm" id="btn-logout" title="Abmelden (${esc(u.display_name)})">
+                    <button class="btn btn-ghost btn-sm topbar-desktop-only" id="btn-logout" title="Abmelden (${esc(u.display_name)})">
                         Abmelden
                     </button>
+                    <div class="topbar-more-wrap topbar-mobile-only">
+                        <button class="btn btn-ghost btn-icon" id="btn-topbar-more" title="Mehr" aria-label="Menü öffnen">⋮</button>
+                        <div class="topbar-more-menu" id="topbar-more-menu" hidden>
+                            <button class="topbar-more-item" id="btn-nav-notes-m" type="button">Notizbuch (Zitate)</button>
+                            <button class="topbar-more-item" id="btn-nav-journal-m" type="button">Lese-Tagebuch</button>
+                            <button class="topbar-more-item" id="btn-nav-style-m" type="button">Mein Stil & Empfehlungen</button>
+                            ${u.role === 'admin' ? `
+                                <button class="topbar-more-item" id="btn-nav-admin-m" type="button">
+                                    ${active === 'admin' ? '← Bibliothek' : 'Verwaltung'}
+                                </button>
+                            ` : ''}
+                            ${window.BooklyAndroid ? `
+                                <button class="topbar-more-item" id="btn-app-update-m" type="button">
+                                    App-Update prüfen (v${esc(appVersion)})
+                                </button>
+                            ` : ''}
+                            <button class="topbar-more-item topbar-more-danger" id="btn-logout-m" type="button">
+                                Abmelden (${esc(u.display_name)})
+                            </button>
+                        </div>
+                    </div>
                 </div>
             </div>
+            ${onSearch ? `
+                <div class="topbar-mobile-search" id="topbar-mobile-search" ${searchValue ? '' : 'hidden'}>
+                    <span class="topbar-search-icon" aria-hidden="true">⌕</span>
+                    <input type="search" id="lib-search-input-m" class="input" placeholder="Titel, Autor, Reihe oder Tag suchen…" value="${esc(searchValue)}">
+                    <button class="btn btn-ghost btn-sm" id="btn-mobile-search-close" type="button" aria-label="Suche schließen">✕</button>
+                </div>
+            ` : ''}
         </header>
     `;
 }
 
 export function bindTopbarEvents({ active = 'library', onSearch = null, onAddBook = null } = {}) {
-    document.getElementById('btn-app-update')?.addEventListener('click', () => {
+    const doUpdate = () => {
         try { window.BooklyAndroid?.checkForUpdates?.(); } catch { /* silent */ }
-    });
-    document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
-        toggleUiTheme();
-        const btn = document.getElementById('btn-toggle-theme');
-        if (btn) btn.textContent = document.documentElement.getAttribute('data-ui-theme') === 'dark' ? '☀' : '☾';
-    });
-    document.getElementById('btn-nav-admin')?.addEventListener('click', () => {
-        navigate(active === 'admin' ? '#/' : '#/admin');
-    });
-    document.getElementById('btn-logout')?.addEventListener('click', async () => {
+    };
+    const doAdmin = () => navigate(active === 'admin' ? '#/' : '#/admin');
+    const doNotes = () => navigate(active === 'notes' ? '#/' : '#/notes');
+    const doJournal = () => navigate(active === 'journal' ? '#/' : '#/journal');
+    const doStyle = () => navigate(active === 'style' ? '#/' : '#/style');
+    const doLogout = async () => {
         await api('/api/auth/logout', { method: 'POST' });
         state.user = null;
         state.books = [];
         toast('Abgemeldet.');
         route();
+    };
+
+    document.getElementById('btn-app-update')?.addEventListener('click', doUpdate);
+    document.getElementById('btn-app-update-m')?.addEventListener('click', doUpdate);
+    document.getElementById('btn-toggle-theme')?.addEventListener('click', (e) => {
+        const btn = e.currentTarget;
+        setUiMode(nextUiMode());
+        const meta = UI_MODE_META[getUiMode()];
+        btn.textContent = meta.icon;
+        btn.title = `Design: ${meta.label}`;
+        btn.setAttribute('aria-label', btn.title);
+        toast(btn.title);
     });
+    document.getElementById('btn-nav-notes')?.addEventListener('click', doNotes);
+    document.getElementById('btn-nav-notes-m')?.addEventListener('click', doNotes);
+    document.getElementById('btn-nav-journal')?.addEventListener('click', doJournal);
+    document.getElementById('btn-nav-journal-m')?.addEventListener('click', doJournal);
+    document.getElementById('btn-nav-style')?.addEventListener('click', doStyle);
+    document.getElementById('btn-nav-style-m')?.addEventListener('click', doStyle);
+    document.getElementById('btn-nav-admin')?.addEventListener('click', doAdmin);
+    document.getElementById('btn-nav-admin-m')?.addEventListener('click', doAdmin);
+    document.getElementById('btn-logout')?.addEventListener('click', doLogout);
+    document.getElementById('btn-logout-m')?.addEventListener('click', doLogout);
+
+    const moreBtn = document.getElementById('btn-topbar-more');
+    const moreMenu = document.getElementById('topbar-more-menu');
+    if (moreBtn && moreMenu) {
+        moreBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            moreMenu.hidden = !moreMenu.hidden;
+        });
+        document.addEventListener('click', (e) => {
+            if (!moreMenu.hidden && !e.target.closest('.topbar-more-wrap')) {
+                moreMenu.hidden = true;
+            }
+        });
+    }
+
     if (onAddBook) {
         document.getElementById('btn-add-book')?.addEventListener('click', onAddBook);
     }
     if (onSearch) {
         const inp = document.getElementById('lib-search-input');
-        inp?.addEventListener('input', (e) => onSearch(e.target.value));
+        const inpM = document.getElementById('lib-search-input-m');
+        const barM = document.getElementById('topbar-mobile-search');
+        inp?.addEventListener('input', (e) => {
+            if (inpM) inpM.value = e.target.value;
+            onSearch(e.target.value);
+        });
+        inpM?.addEventListener('input', (e) => {
+            if (inp) inp.value = e.target.value;
+            onSearch(e.target.value);
+        });
+        document.getElementById('btn-mobile-search')?.addEventListener('click', () => {
+            if (!barM) return;
+            barM.hidden = !barM.hidden;
+            if (!barM.hidden) inpM?.focus();
+        });
+        document.getElementById('btn-mobile-search-close')?.addEventListener('click', () => {
+            if (inpM && inpM.value) {
+                inpM.value = '';
+                if (inp) inp.value = '';
+                onSearch('');
+            }
+            if (barM) barM.hidden = true;
+        });
     }
 }
 
@@ -258,7 +340,7 @@ function renderLogin(showRequestForm = false) {
                 },
             });
             state.user = res.user;
-            applyUiTheme(state.user?.preferences?.ui_theme || 'light');
+            applyUiMode(state.user?.preferences?.ui_mode || 'system');
             route();
         } catch (err) {
             toast(err.message);
@@ -371,9 +453,31 @@ export async function route() {
         return;
     }
 
-    const readMatch = hash.match(/^#\/read\/(\d+)$/);
+    const readMatch = hash.match(/^#\/read\/(\d+)(?:\?(.*))?$/);
     if (readMatch) {
-        await renderReader(appEl, parseInt(readMatch[1], 10));
+        const qParams = new URLSearchParams(readMatch[2] || '');
+        const chRaw = qParams.get('ch');
+        const offRaw = qParams.get('off');
+        await renderReader(appEl, parseInt(readMatch[1], 10), {
+            startAtMax: qParams.get('pos') === 'max',
+            startChapter: chRaw !== null ? parseInt(chRaw, 10) : null,
+            startOffset: offRaw !== null ? parseInt(offRaw, 10) : null,
+        });
+        return;
+    }
+
+    if (hash === '#/notes') {
+        await renderCommonplaceBook(appEl);
+        return;
+    }
+
+    if (hash === '#/journal') {
+        await renderReadingJournal(appEl);
+        return;
+    }
+
+    if (hash === '#/style') {
+        await renderStyleProfile(appEl);
         return;
     }
 
@@ -396,14 +500,37 @@ async function boot() {
         state.allowAccessRequests = !!status.allow_access_requests;
         state.user = status.user || null;
         document.title = state.siteName;
-        if (state.user?.preferences?.ui_theme) {
-            applyUiTheme(state.user.preferences.ui_theme);
-        }
+        applyUiMode(state.user ? (state.user.preferences?.ui_mode || 'system') : undefined);
     } catch (err) {
         toast('Verbindung zum Server fehlgeschlagen.');
     }
 
+    window.addEventListener('online', () => {
+        flushOfflineSyncQueue().then((n) => {
+            if (n > 0) toast(`${n} Offline-Änderung${n === 1 ? '' : 'en'} synchronisiert.`);
+        }).catch(() => {});
+    });
+    if (navigator.onLine) {
+        flushOfflineSyncQueue().catch(() => {});
+    }
+
     window.addEventListener('hashchange', route);
+
+    // Optionaler Sofort-Einstieg ins zuletzt geöffnete Buch (#1, opt-in)
+    if (state.user && state.user.preferences?.auto_open_last && (!window.location.hash || window.location.hash === '#/')) {
+        try {
+            const res = await api('/api/books');
+            state.books = res.books || [];
+            const recent = state.books
+                .filter(b => b.state.status === 'reading' || b.state.last_read_at)
+                .sort((a, b) => (b.state.last_read_at || '').localeCompare(a.state.last_read_at || ''))[0];
+            if (recent) {
+                navigate(`#/read/${recent.id}`);
+                return;
+            }
+        } catch { /* fallback to salon */ }
+    }
+
     await route();
 }
 
@@ -413,8 +540,12 @@ window.__booklyHandleBack = () => {
         modalRoot.innerHTML = '';
         return true;
     }
+    if (typeof window.__booklyReaderBack === 'function' && window.__booklyReaderBack()) {
+        return true;
+    }
     const hash = window.location.hash || '#/';
     if (hash && hash !== '#/' && hash !== '#') {
+        try { window.__booklyFlushProgress?.(true); } catch { /* silent */ }
         navigate('#/');
         return true;
     }

@@ -26,6 +26,10 @@ return [
     // Geschütztes Speicherverzeichnis (kann auch außerhalb des Webroots liegen, z. B. dirname(__DIR__) . '/bookly-storage')
     'storage_path' => __DIR__ . '/storage',
 
+    // Optionaler Zielordner für die persönlichen Geschmacks-Markdown-Dateien (.md) pro Benutzer
+    // (Standard: <storage_path>/taste-profiles; bei lokalem Betrieb z. B. 'C:/Users/.../Romane')
+    'taste_profile_dir' => null,
+
     // Maximale Upload-Größe in Bytes (Standard: 64 MB)
     'max_upload_bytes' => 64 * 1024 * 1024,
 

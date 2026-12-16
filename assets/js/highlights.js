@@ -94,6 +94,18 @@ function resolveAnchor(fullText, hl) {
     if (idx >= 0) {
         return { start: idx, end: idx + quote.length };
     }
+
+    // 4. Whitespace-normalisierter Fallback (z. B. bei absatzübergreifenden Markierungen)
+    const normQuote = quote.replace(/\s+/g, ' ').trim();
+    if (normQuote.length >= 4) {
+        const res = resolveSearchMatchInDom({ __fullText: fullText }, {
+            match: normQuote,
+            prefix: (hl.quote_prefix || '').replace(/\s+/g, ' ').trim(),
+            suffix: (hl.quote_suffix || '').replace(/\s+/g, ' ').trim(),
+            offset: hl.start_offset || 0,
+        });
+        if (res) return res;
+    }
     return null;
 }
 
@@ -147,7 +159,9 @@ export function wrapTextRange(root, start, end, { className = 'bookly-hl', attrs
 export function unwrapMarks(marks) {
     if (!marks || !marks.length) return;
     const parents = new Set();
-    for (const m of marks) {
+    // Rückwärts unwrappen, damit verschachtelte <mark>-Elemente sauber gelöst werden
+    for (let i = marks.length - 1; i >= 0; i--) {
+        const m = marks[i];
         const p = m?.parentNode;
         if (!p) continue;
         while (m.firstChild) p.insertBefore(m.firstChild, m);
@@ -159,6 +173,8 @@ export function unwrapMarks(marks) {
 
 /**
  * Wendet alle Markierungen des aktuellen Kapitels auf den DOM an.
+ * Geteilte Mitglieder-Markierungen werden zuerst (außen) und eigene zuletzt (innen) gewickelt,
+ * sodass eigene Markierungen bei Überlappung immer Klick-Priorität haben.
  */
 export function applyHighlightsToDom(root, highlights) {
     // Bestehende Marks sauber entfernen (unwrappen)
@@ -167,27 +183,41 @@ export function applyHighlightsToDom(root, highlights) {
     if (!highlights || highlights.length === 0) return;
 
     const { fullText } = collectTextNodes(root);
-    const resolved = [];
+    const sharedResolved = [];
+    const ownResolved = [];
     for (const hl of highlights) {
         const r = resolveAnchor(fullText, hl);
-        if (r) resolved.push({ hl, start: r.start, end: r.end });
+        if (!r) continue;
+        if (hl.is_own === false) {
+            sharedResolved.push({ hl, start: r.start, end: r.end });
+        } else {
+            ownResolved.push({ hl, start: r.start, end: r.end });
+        }
     }
 
-    // Von hinten nach vorne anwenden
-    resolved.sort((a, b) => b.start - a.start);
-    for (const item of resolved) {
-        const hasNote = Boolean(item.hl.note && String(item.hl.note).trim() !== '');
-        const attrs = {
-            'data-hl-id': item.hl.id,
-            'data-color': item.hl.color || 'sand',
-        };
-        if (hasNote) attrs['data-has-note'] = '1';
-        wrapTextRange(root, item.start, item.end, {
-            className: 'bookly-hl',
-            attrs,
-            tailAttrs: hasNote ? { 'data-hl-tail': '1' } : {},
-        });
-    }
+    const applyList = (list, isSharedMark) => {
+        list.sort((a, b) => b.start - a.start);
+        for (const item of list) {
+            const hasNote = Boolean(item.hl.note && String(item.hl.note).trim() !== '');
+            const attrs = {
+                'data-hl-id': item.hl.id,
+                'data-color': item.hl.color || 'sand',
+            };
+            if (hasNote) attrs['data-has-note'] = '1';
+            if (isSharedMark) {
+                attrs['data-shared'] = '1';
+                if (item.hl.author_name) attrs['data-author'] = item.hl.author_name;
+            }
+            wrapTextRange(root, item.start, item.end, {
+                className: isSharedMark ? 'bookly-hl bookly-hl-shared' : 'bookly-hl',
+                attrs,
+                tailAttrs: hasNote ? { 'data-hl-tail': '1' } : {},
+            });
+        }
+    };
+
+    applyList(sharedResolved, true);
+    applyList(ownResolved, false);
 }
 
 /**
@@ -197,7 +227,7 @@ export function resolveSearchMatchInDom(root, hit) {
     const matchStr = String(hit?.match || '').trim();
     if (!matchStr) return null;
 
-    const { fullText } = collectTextNodes(root);
+    const fullText = (root && typeof root.__fullText === 'string') ? root.__fullText : collectTextNodes(root).fullText;
     if (!fullText) return null;
 
     // Normalisierten Text (analog zu HtmlSanitizer::extractPlainText) + Index-Mapping aufbauen
@@ -271,15 +301,265 @@ export function resolveSearchMatchInDom(root, hit) {
 
 /**
  * Findet das DOM-Element / die Position für einen bestimmten Zeichen-Offset im Kapitel.
+ * Überspringt unsichtbare Whitespace-Zeichen, damit der Seitensprung nie still fehlschlägt.
  */
 export function getRectForCharOffset(root, charOffset) {
     const { nodes } = collectTextNodes(root);
     if (nodes.length === 0) return null;
-    const target = nodes.find(n => charOffset >= n.start && charOffset <= n.end) || nodes[nodes.length - 1];
-    const local = Math.max(0, Math.min(target.node.nodeValue.length, charOffset - target.start));
+
+    const measureNodeAt = (item, localIdx) => {
+        const val = item.node.nodeValue || '';
+        if (!val.length) return null;
+        const idx = Math.max(0, Math.min(val.length - 1, localIdx));
+        const range = document.createRange();
+        range.setStart(item.node, idx);
+        range.setEnd(item.node, Math.min(val.length, idx + 1));
+        const rect = range.getBoundingClientRect();
+        return rect && (rect.width > 0 || rect.height > 0) ? rect : null;
+    };
+
+    let targetIdx = nodes.findIndex(n => charOffset >= n.start && charOffset <= n.end);
+    if (targetIdx < 0) targetIdx = nodes.length - 1;
+
+    const firstItem = nodes[targetIdx];
+    const localStart = Math.max(0, Math.min(firstItem.node.nodeValue.length - 1, charOffset - firstItem.start));
+    const direct = measureNodeAt(firstItem, localStart);
+    if (direct) return direct;
+
+    // Vorwärts nach dem nächsten sichtbaren Zeichen suchen
+    for (let i = targetIdx; i < nodes.length; i++) {
+        const val = nodes[i].node.nodeValue || '';
+        const from = i === targetIdx ? localStart : 0;
+        const m = val.slice(from).search(/\S/);
+        if (m >= 0) {
+            const r = measureNodeAt(nodes[i], from + m);
+            if (r) return r;
+        }
+    }
+    // Rückwärts nach dem vorherigen sichtbaren Zeichen suchen
+    for (let i = targetIdx; i >= 0; i--) {
+        const val = nodes[i].node.nodeValue || '';
+        const trimmed = val.trimEnd();
+        if (trimmed.length > 0) {
+            const r = measureNodeAt(nodes[i], trimmed.length - 1);
+            if (r) return r;
+        }
+    }
+    return null;
+}
+
+/**
+ * Bestimmt per Binärsuche den exakten Zeichen-Offset des ersten im Viewport sichtbaren Textes.
+ */
+export function findFirstVisibleCharOffset(root, viewportRect, mode = 'paged') {
+    const { nodes } = collectTextNodes(root);
+    if (nodes.length === 0 || !viewportRect) return null;
+
+    const visibleNodes = [];
+    for (const item of nodes) {
+        if (/\S/.test(item.node.nodeValue || '')) {
+            visibleNodes.push(item);
+        }
+    }
+    if (visibleNodes.length === 0) return null;
+
+    const isAfterStart = (item) => {
+        const val = item.node.nodeValue;
+        const idx = val.search(/\S/);
+        if (idx < 0) return false;
+        const range = document.createRange();
+        range.setStart(item.node, idx);
+        range.setEnd(item.node, Math.min(val.length, idx + 1));
+        const r = range.getBoundingClientRect();
+        if (!r || (r.width === 0 && r.height === 0)) return false;
+        if (mode === 'scroll') {
+            return r.bottom >= viewportRect.top + 4;
+        }
+        return r.right >= viewportRect.left + 4;
+    };
+
+    let lo = 0;
+    let hi = visibleNodes.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (isAfterStart(visibleNodes[mid])) {
+            best = mid;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+
+    const chosen = visibleNodes[best];
+    const val = chosen.node.nodeValue;
+    const firstNonWs = Math.max(0, val.search(/\S/));
+    return chosen.start + firstNonWs;
+}
+
+/**
+ * Findet den exakten Zeichen-Offset im Kapitel unter den Bildschirmkoordinaten (clientX, clientY).
+ * Funktioniert 100 % zuverlässig per Range-Geometrie, auch bei user-select: none auf Touch-Geräten.
+ */
+export function charOffsetFromPoint(root, clientX, clientY, viewportRect = null) {
+    const { nodes, fullText } = collectTextNodes(root);
+    if (nodes.length === 0) return null;
+
+    // 1. Schneller Pfad über caretRangeFromPoint / caretPositionFromPoint
+    try {
+        let hitNode = null;
+        let hitOff = 0;
+        if (typeof document.caretRangeFromPoint === 'function') {
+            const r = document.caretRangeFromPoint(clientX, clientY);
+            if (r && r.startContainer && r.startContainer.nodeType === Node.TEXT_NODE && root.contains(r.startContainer)) {
+                hitNode = r.startContainer;
+                hitOff = r.startOffset;
+            }
+        } else if (typeof document.caretPositionFromPoint === 'function') {
+            const p = document.caretPositionFromPoint(clientX, clientY);
+            if (p && p.offsetNode && p.offsetNode.nodeType === Node.TEXT_NODE && root.contains(p.offsetNode)) {
+                hitNode = p.offsetNode;
+                hitOff = p.offset;
+            }
+        }
+        if (hitNode) {
+            const found = nodes.find(n => n.node === hitNode);
+            if (found) {
+                // Geometrie-Check: Blink liefert bei CSS-Multi-Column + translateX auf Folgeseiten teils
+                // Offsets aus einer anderen Spalte – nur akzeptieren, wenn der Treffer wirklich nah am Tipp-Punkt liegt!
+                const val = hitNode.nodeValue || '';
+                const idx = Math.max(0, Math.min(Math.max(0, val.length - 1), hitOff));
+                if (val.length > 0) {
+                    const checkRange = document.createRange();
+                    checkRange.setStart(hitNode, idx);
+                    checkRange.setEnd(hitNode, Math.min(val.length, idx + 1));
+                    const hr = checkRange.getBoundingClientRect();
+                    if (hr && (hr.width > 0 || hr.height > 0)) {
+                        const dx = clientX < hr.left ? hr.left - clientX : (clientX > hr.right ? clientX - hr.right : 0);
+                        const dy = clientY < hr.top ? hr.top - clientY : (clientY > hr.bottom ? clientY - hr.bottom : 0);
+                        if (dx <= 44 && dy <= 44) {
+                            return Math.max(0, Math.min(fullText.length - 1, found.start + hitOff));
+                        }
+                    }
+                }
+            }
+        }
+    } catch { /* fallback below */ }
+
+    // 2. Bulletproof Range-Fallback (funktioniert immer, auch mit user-select: none)
+    const vp = viewportRect || root.getBoundingClientRect();
+    const candidates = [];
     const range = document.createRange();
-    range.setStart(target.node, local);
-    range.setEnd(target.node, Math.min(target.node.nodeValue.length, local + 1));
-    const rect = range.getBoundingClientRect();
-    return rect && (rect.width > 0 || rect.height > 0) ? rect : null;
+
+    for (const item of nodes) {
+        if (!/\S/.test(item.node.nodeValue || '')) continue;
+        range.selectNodeContents(item.node);
+        const r = range.getBoundingClientRect();
+        if (!r || (r.width === 0 && r.height === 0)) continue;
+        if (r.right < vp.left - 24 || r.left > vp.right + 24 || r.bottom < vp.top - 24 || r.top > vp.bottom + 24) {
+            continue;
+        }
+        const dx = clientX < r.left ? r.left - clientX : (clientX > r.right ? clientX - r.right : 0);
+        const dy = clientY < r.top ? r.top - clientY : (clientY > r.bottom ? clientY - r.bottom : 0);
+        candidates.push({ item, dist: dy * 3 + dx });
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => a.dist - b.dist);
+
+    let bestOffset = null;
+    let bestScore = Infinity;
+    const topCandidates = candidates.slice(0, 6);
+
+    for (const { item } of topCandidates) {
+        const val = item.node.nodeValue || '';
+        const len = val.length;
+        // Erst per getClientRects die beste Zeile im Textknoten prüfen, dann Zeichen genau bestimmen
+        for (let i = 0; i < len; i++) {
+            if (/\s/.test(val[i])) continue;
+            range.setStart(item.node, i);
+            range.setEnd(item.node, i + 1);
+            const r = range.getBoundingClientRect();
+            if (!r || (r.width === 0 && r.height === 0)) continue;
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const dy = Math.abs(clientY - cy);
+            const dx = Math.abs(clientX - cx);
+            const score = dy * 4 + dx;
+            if (score < bestScore) {
+                bestScore = score;
+                bestOffset = item.start + i;
+            }
+        }
+        if (bestScore < 14) break;
+    }
+
+    return bestOffset;
+}
+
+/**
+ * Erweitert einen Zeichen-Offset auf vollständige Wortgrenzen (Unicode-fähig).
+ */
+export function expandOffsetToWord(fullText, offset) {
+    if (!fullText || fullText.length === 0) return { start: 0, end: 0 };
+    let idx = Math.max(0, Math.min(fullText.length - 1, offset));
+    const isWordChar = (ch) => /[\p{L}\p{N}_'-]/u.test(ch);
+
+    if (!isWordChar(fullText[idx])) {
+        if (idx > 0 && isWordChar(fullText[idx - 1])) idx--;
+        else if (idx + 1 < fullText.length && isWordChar(fullText[idx + 1])) idx++;
+        else return { start: idx, end: Math.min(fullText.length, idx + 1) };
+    }
+
+    let start = idx;
+    let end = idx + 1;
+    while (start > 0 && isWordChar(fullText[start - 1])) start--;
+    while (end < fullText.length && isWordChar(fullText[end])) end++;
+    return { start, end };
+}
+
+/**
+ * Liefert alle sichtbaren Zeilen-Rechtecke (DOMRect[]) für einen Zeichenbereich [start, end).
+ */
+export function getClientRectsForCharRange(root, startOffset, endOffset) {
+    const start = Math.min(startOffset, endOffset);
+    const end = Math.max(startOffset, endOffset);
+    if (end <= start) return [];
+
+    const { nodes } = collectTextNodes(root);
+    const rects = [];
+    const range = document.createRange();
+
+    for (const item of nodes) {
+        if (item.end <= start || item.start >= end) continue;
+        const localStart = Math.max(0, start - item.start);
+        const localEnd = Math.min(item.node.nodeValue.length, end - item.start);
+        if (localEnd <= localStart) continue;
+        range.setStart(item.node, localStart);
+        range.setEnd(item.node, localEnd);
+        for (const r of Array.from(range.getClientRects())) {
+            if (r.width > 0.5 && r.height > 0.5) {
+                rects.push(r);
+            }
+        }
+    }
+    return rects;
+}
+
+/**
+ * Erzeugt aus einem Zeichenbereich [startOffset, endOffset) den W3C-Dual-Anchor für die Highlights-API.
+ */
+export function anchorFromCharRange(root, startOffset, endOffset) {
+    const start = Math.min(startOffset, endOffset);
+    const end = Math.max(startOffset, endOffset);
+    if (end <= start) return null;
+    const { fullText } = collectTextNodes(root);
+    const quote = fullText.slice(start, end).trim();
+    if (!quote) return null;
+    return {
+        start_offset: start,
+        end_offset: end,
+        quote_exact: quote,
+        quote_prefix: fullText.slice(Math.max(0, start - 36), start),
+        quote_suffix: fullText.slice(end, end + 36),
+    };
 }

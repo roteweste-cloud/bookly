@@ -27,8 +27,15 @@ final class BookController
                    s.char_offset AS user_char_offset,
                    s.pdf_page AS user_pdf_page,
                    s.progress AS user_progress,
+                   s.max_chapter_index AS user_max_chapter_index,
+                   s.max_char_offset AS user_max_char_offset,
+                   s.max_pdf_page AS user_max_pdf_page,
+                   s.max_progress AS user_max_progress,
                    s.last_read_at AS user_last_read_at,
-                   (SELECT COUNT(*) FROM highlights h WHERE h.book_id = b.id AND h.user_id = :uid_hl) AS user_highlights_count
+                   s.reflection AS user_reflection,
+                   (SELECT COUNT(*) FROM highlights h WHERE h.book_id = b.id AND h.user_id = :uid_hl) AS user_highlights_count,
+                   (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id AND bm.user_id = :uid_bm) AS user_bookmarks_count,
+                   (SELECT fb.overall_rating FROM book_feedback fb WHERE fb.book_id = b.id AND fb.user_id = :uid_fb LIMIT 1) AS user_feedback_rating
             FROM books b
             JOIN users u ON u.id = b.owner_id
             LEFT JOIN user_book_state s ON s.book_id = b.id AND s.user_id = :uid
@@ -47,6 +54,8 @@ final class BookController
         $stmt->execute([
             ':uid' => $user['id'],
             ':uid_hl' => $user['id'],
+            ':uid_bm' => $user['id'],
+            ':uid_fb' => $user['id'],
             ':is_admin' => $user['role'] === 'admin' ? 1 : 0,
             ':uid2' => $user['id'],
             ':uid3' => $user['id'],
@@ -490,6 +499,10 @@ final class BookController
                 'char_offset' => 0,
                 'pdf_page' => 1,
                 'progress' => 0.0,
+                'max_chapter_index' => 0,
+                'max_char_offset' => 0,
+                'max_pdf_page' => 1,
+                'max_progress' => 0.0,
                 'last_read_at' => null,
             ],
         ];
@@ -501,14 +514,20 @@ final class BookController
             'SELECT b.*, u.display_name AS owner_name,
                     s.status AS user_status, s.is_favorite AS user_favorite,
                     s.chapter_index AS user_chapter_index, s.char_offset AS user_char_offset,
-                    s.pdf_page AS user_pdf_page, s.progress AS user_progress, s.last_read_at AS user_last_read_at,
-                    (SELECT COUNT(*) FROM highlights h WHERE h.book_id = b.id AND h.user_id = ?) AS user_highlights_count
+                    s.pdf_page AS user_pdf_page, s.progress AS user_progress,
+                    s.max_chapter_index AS user_max_chapter_index, s.max_char_offset AS user_max_char_offset,
+                    s.max_pdf_page AS user_max_pdf_page, s.max_progress AS user_max_progress,
+                    s.last_read_at AS user_last_read_at,
+                    s.reflection AS user_reflection,
+                    (SELECT COUNT(*) FROM highlights h WHERE h.book_id = b.id AND h.user_id = ?) AS user_highlights_count,
+                    (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id AND bm.user_id = ?) AS user_bookmarks_count,
+                    (SELECT fb.overall_rating FROM book_feedback fb WHERE fb.book_id = b.id AND fb.user_id = ? LIMIT 1) AS user_feedback_rating
              FROM books b
              JOIN users u ON u.id = b.owner_id
              LEFT JOIN user_book_state s ON s.book_id = b.id AND s.user_id = ?
              WHERE b.id = ?'
         );
-        $stmt->execute([$user['id'], $user['id'], $id]);
+        $stmt->execute([$user['id'], $user['id'], $user['id'], $user['id'], $id]);
         $book = $stmt->fetch();
         if (!$book) {
             Http::error('Buch nicht gefunden.', 404);
@@ -554,6 +573,9 @@ final class BookController
             'file_size' => (int)$row['file_size'],
             'original_filename' => (string)($row['original_filename'] ?? ''),
             'highlights_count' => (int)($row['user_highlights_count'] ?? 0),
+            'bookmarks_count' => (int)($row['user_bookmarks_count'] ?? 0),
+            'user_rating' => $row['user_feedback_rating'] !== null ? (int)$row['user_feedback_rating'] : 0,
+            'has_feedback' => $row['user_feedback_rating'] !== null,
             'created_at' => (string)$row['created_at'],
             'updated_at' => (string)$row['updated_at'],
             'state' => [
@@ -563,7 +585,12 @@ final class BookController
                 'char_offset' => (int)($row['user_char_offset'] ?? 0),
                 'pdf_page' => (int)($row['user_pdf_page'] ?? 1),
                 'progress' => (float)($row['user_progress'] ?? 0.0),
+                'max_chapter_index' => (int)($row['user_max_chapter_index'] ?? ($row['user_chapter_index'] ?? 0)),
+                'max_char_offset' => (int)($row['user_max_char_offset'] ?? ($row['user_char_offset'] ?? 0)),
+                'max_pdf_page' => (int)($row['user_max_pdf_page'] ?? ($row['user_pdf_page'] ?? 1)),
+                'max_progress' => max((float)($row['user_max_progress'] ?? 0.0), (float)($row['user_progress'] ?? 0.0)),
                 'last_read_at' => $row['user_last_read_at'] ?? null,
+                'reflection' => (string)($row['user_reflection'] ?? ''),
             ],
         ];
     }

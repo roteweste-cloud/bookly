@@ -103,6 +103,8 @@
     --font-serif: 'Literata', Georgia, 'Iowan Old Style', serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
+    color-scheme: light;
+
     /* Standard: Warmes Naturpapier (Editorial / Privater Lesesalon) */
     --bg: #F5F1E8;
     --bg-subtle: #EDE7DB;
@@ -146,6 +148,7 @@
 }
 
 html[data-ui-theme="dark"] {
+    color-scheme: dark;
     --bg: #171614;
     --bg-subtle: #1D1B18;
     --surface: #201E1B;

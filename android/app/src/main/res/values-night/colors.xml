@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bookly_paper">#171614</color>
+    <color name="bookly_surface">#201E1B</color>
+    <color name="bookly_ink">#DDD7CC</color>
+    <color name="bookly_ink_muted">#9E9689</color>
+</resources>

@@ -117,18 +117,49 @@ final class ReaderController
         $charOffset = max(0, (int)($body['char_offset'] ?? 0));
         $pdfPage = max(1, (int)($body['pdf_page'] ?? 1));
         $progress = max(0.0, min(1.0, (float)($body['progress'] ?? 0.0)));
+        $resetMax = !empty($body['reset_max']);
         $now = Bootstrap::now();
 
         $pdo = Database::pdo();
-        $stmt = $pdo->prepare('SELECT status, started_at FROM user_book_state WHERE user_id = ? AND book_id = ?');
+        $stmt = $pdo->prepare(
+            'SELECT status, started_at, max_chapter_index, max_char_offset, max_pdf_page, max_progress
+             FROM user_book_state WHERE user_id = ? AND book_id = ?'
+        );
         $stmt->execute([$user['id'], $bookId]);
         $existing = $stmt->fetch();
 
+        $maxChapterIndex = $chapterIndex;
+        $maxCharOffset = $charOffset;
+        $maxPdfPage = $pdfPage;
+        $maxProgress = $progress;
+
+        if ($existing && !$resetMax) {
+            $prevMaxCh = (int)($existing['max_chapter_index'] ?? 0);
+            $prevMaxOff = (int)($existing['max_char_offset'] ?? 0);
+            $prevMaxPdf = max(1, (int)($existing['max_pdf_page'] ?? 1));
+            $prevMaxProg = (float)($existing['max_progress'] ?? 0.0);
+
+            $isFurtherText = ($chapterIndex > $prevMaxCh)
+                || ($chapterIndex === $prevMaxCh && $charOffset > $prevMaxOff)
+                || ($progress > $prevMaxProg + 0.0005);
+
+            if ($isFurtherText) {
+                $maxChapterIndex = $chapterIndex;
+                $maxCharOffset = $charOffset;
+                $maxProgress = max($progress, $prevMaxProg);
+            } else {
+                $maxChapterIndex = $prevMaxCh;
+                $maxCharOffset = $prevMaxOff;
+                $maxProgress = $prevMaxProg;
+            }
+            $maxPdfPage = max($pdfPage, $prevMaxPdf);
+        }
+
         $status = $existing ? (string)$existing['status'] : 'reading';
-        if ($status === 'unread' && $progress > 0.005) {
+        if ($status === 'unread' && max($progress, $maxProgress) > 0.005) {
             $status = 'reading';
         }
-        if ($progress >= 0.985) {
+        if (max($progress, $maxProgress) >= 0.985) {
             $status = 'finished';
         }
 
@@ -136,36 +167,77 @@ final class ReaderController
             $pdo->prepare(
                 'UPDATE user_book_state
                  SET status = ?, chapter_index = ?, char_offset = ?, pdf_page = ?, progress = ?,
+                     max_chapter_index = ?, max_char_offset = ?, max_pdf_page = ?, max_progress = ?,
                      last_read_at = ?, started_at = COALESCE(started_at, ?), updated_at = ?
                  WHERE user_id = ? AND book_id = ?'
-            )->execute([$status, $chapterIndex, $charOffset, $pdfPage, $progress, $now, $now, $now, $user['id'], $bookId]);
+            )->execute([
+                $status, $chapterIndex, $charOffset, $pdfPage, $progress,
+                $maxChapterIndex, $maxCharOffset, $maxPdfPage, $maxProgress,
+                $now, $now, $now, $user['id'], $bookId
+            ]);
         } else {
             $pdo->prepare(
-                'INSERT INTO user_book_state (user_id, book_id, status, chapter_index, char_offset, pdf_page, progress, last_read_at, started_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            )->execute([$user['id'], $bookId, $status, $chapterIndex, $charOffset, $pdfPage, $progress, $now, $now, $now]);
+                'INSERT INTO user_book_state (
+                     user_id, book_id, status, chapter_index, char_offset, pdf_page, progress,
+                     max_chapter_index, max_char_offset, max_pdf_page, max_progress,
+                     last_read_at, started_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([
+                $user['id'], $bookId, $status, $chapterIndex, $charOffset, $pdfPage, $progress,
+                $maxChapterIndex, $maxCharOffset, $maxPdfPage, $maxProgress,
+                $now, $now, $now
+            ]);
         }
 
-        Http::json(['ok' => true, 'status' => $status, 'progress' => $progress]);
+        Http::json([
+            'ok' => true,
+            'status' => $status,
+            'progress' => $progress,
+            'max_chapter_index' => $maxChapterIndex,
+            'max_char_offset' => $maxCharOffset,
+            'max_pdf_page' => $maxPdfPage,
+            'max_progress' => $maxProgress,
+        ]);
     }
 
     public static function listHighlights(int $bookId): never
     {
         $user = Auth::requireUser();
-        BookController::findAuthorizedBook($bookId, $user);
+        $book = BookController::findAuthorizedBook($bookId, $user);
 
-        $stmt = Database::pdo()->prepare(
-            'SELECT * FROM highlights WHERE user_id = ? AND book_id = ?
-             ORDER BY chapter_index ASC, start_offset ASC, created_at ASC'
-        );
-        $stmt->execute([$user['id'], $bookId]);
+        $isSharedBook = ($book['visibility'] ?? 'private') !== 'private';
+        if ($isSharedBook) {
+            $stmt = Database::pdo()->prepare(
+                'SELECT h.*, u.display_name AS author_name
+                 FROM highlights h
+                 JOIN users u ON u.id = h.user_id
+                 WHERE h.book_id = ?
+                 ORDER BY h.chapter_index ASC, h.start_offset ASC, h.created_at ASC'
+            );
+            $stmt->execute([$bookId]);
+        } else {
+            $stmt = Database::pdo()->prepare(
+                'SELECT h.*, u.display_name AS author_name
+                 FROM highlights h
+                 JOIN users u ON u.id = h.user_id
+                 WHERE h.user_id = ? AND h.book_id = ?
+                 ORDER BY h.chapter_index ASC, h.start_offset ASC, h.created_at ASC'
+            );
+            $stmt->execute([$user['id'], $bookId]);
+        }
+
         $rows = $stmt->fetchAll();
         foreach ($rows as &$r) {
             $r['id'] = (int)$r['id'];
+            $r['user_id'] = (int)$r['user_id'];
+            $r['book_id'] = (int)$r['book_id'];
             $r['chapter_index'] = (int)$r['chapter_index'];
             $r['start_offset'] = (int)$r['start_offset'];
             $r['end_offset'] = (int)$r['end_offset'];
+            $r['is_own'] = ((int)$r['user_id'] === (int)$user['id']);
+            $r['author_name'] = (string)($r['author_name'] ?? '');
         }
+        unset($r);
         Http::json(['highlights' => $rows]);
     }
 
@@ -315,6 +387,10 @@ final class ReaderController
             Http::json(['results' => []]);
         }
 
+        // Optionale spoilerfreie Begrenzung (nur Stellen vor max_chapter / max_offset)
+        $maxChapter = isset($_GET['max_chapter']) && $_GET['max_chapter'] !== '' ? (int)$_GET['max_chapter'] : null;
+        $maxOffset = isset($_GET['max_offset']) && $_GET['max_offset'] !== '' ? (int)$_GET['max_offset'] : null;
+
         $manifestPath = Bootstrap::storagePath("books/{$book['uuid']}/manifest.json");
         $manifest = is_file($manifestPath) ? (json_decode((string)file_get_contents($manifestPath), true) ?: []) : [];
         $chapters = $manifest['chapters'] ?? [];
@@ -325,6 +401,9 @@ final class ReaderController
 
         foreach ($chapters as $ch) {
             $cIdx = (int)$ch['index'];
+            if ($maxChapter !== null && $cIdx > $maxChapter) {
+                break;
+            }
             $file = Bootstrap::storagePath("books/{$book['uuid']}/chapters/{$cIdx}.html");
             if (!is_file($file)) {
                 continue;
@@ -335,6 +414,9 @@ final class ReaderController
             $offset = 0;
             $chapterOccurrence = 0;
             while (($pos = mb_strpos($plainLower, $qLower, $offset)) !== false) {
+                if ($maxChapter !== null && $cIdx === $maxChapter && $maxOffset !== null && $pos >= $maxOffset) {
+                    break;
+                }
                 $startCtx = max(0, $pos - 55);
                 $snippet = mb_substr($plain, $startCtx, $qLen + 110);
                 if ($startCtx > 0) {
@@ -368,5 +450,224 @@ final class ReaderController
         }
 
         Http::json(['results' => $results]);
+    }
+
+    /* ---------- Seiden-Lesezeichen (Bookmarks) ---------- */
+
+    public static function listBookmarks(int $bookId): never
+    {
+        $user = Auth::requireUser();
+        BookController::findAuthorizedBook($bookId, $user);
+
+        $stmt = Database::pdo()->prepare(
+            'SELECT * FROM bookmarks WHERE user_id = ? AND book_id = ?
+             ORDER BY chapter_index ASC, char_offset ASC, created_at ASC'
+        );
+        $stmt->execute([$user['id'], $bookId]);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int)$r['id'];
+            $r['book_id'] = (int)$r['book_id'];
+            $r['chapter_index'] = (int)$r['chapter_index'];
+            $r['char_offset'] = (int)$r['char_offset'];
+        }
+        Http::json(['bookmarks' => $rows]);
+    }
+
+    public static function createBookmark(int $bookId): never
+    {
+        $user = Auth::requireUser();
+        BookController::findAuthorizedBook($bookId, $user);
+
+        $body = Http::jsonBody();
+        $chapterIndex = max(0, (int)($body['chapter_index'] ?? 0));
+        $charOffset = max(0, (int)($body['char_offset'] ?? 0));
+        $label = mb_substr(trim((string)($body['label'] ?? '')), 0, 160);
+        $excerpt = mb_substr(trim((string)($body['excerpt'] ?? '')), 0, 260);
+        $now = Bootstrap::now();
+
+        $pdo = Database::pdo();
+        $pdo->prepare(
+            'INSERT INTO bookmarks (user_id, book_id, chapter_index, char_offset, label, excerpt, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([$user['id'], $bookId, $chapterIndex, $charOffset, $label, $excerpt, $now]);
+
+        $id = (int)$pdo->lastInsertId();
+        $stmt = $pdo->prepare('SELECT * FROM bookmarks WHERE id = ?');
+        $stmt->execute([$id]);
+        $bm = $stmt->fetch();
+        $bm['id'] = (int)$bm['id'];
+        $bm['book_id'] = (int)$bm['book_id'];
+        $bm['chapter_index'] = (int)$bm['chapter_index'];
+        $bm['char_offset'] = (int)$bm['char_offset'];
+
+        Http::json(['ok' => true, 'bookmark' => $bm], 201);
+    }
+
+    public static function deleteBookmark(int $bmId): never
+    {
+        $user = Auth::requireUser();
+        Database::pdo()->prepare('DELETE FROM bookmarks WHERE id = ? AND user_id = ?')
+            ->execute([$bmId, $user['id']]);
+        Http::json(['ok' => true]);
+    }
+
+    /* ---------- Lese-Sitzungen & Persönliches WPM ---------- */
+
+    public static function recordSession(int $bookId): never
+    {
+        $user = Auth::requireUser();
+        BookController::findAuthorizedBook($bookId, $user);
+
+        $body = Http::jsonBody();
+        $durationSec = max(10, min(14400, (int)($body['duration_sec'] ?? 0)));
+        $wordsRead = max(0, min(200000, (int)($body['words_read'] ?? 0)));
+        $wpm = ($durationSec >= 20 && $wordsRead >= 20)
+            ? (int)round($wordsRead / ($durationSec / 60))
+            : 0;
+        if ($wpm > 800) {
+            $wpm = 0; // Ausreißer durch schnelles Durchblättern ignorieren
+        }
+
+        $now = Bootstrap::now();
+        $startedAt = trim((string)($body['started_at'] ?? ''));
+        if ($startedAt === '') {
+            $startedAt = date('Y-m-d H:i:s', time() - $durationSec);
+        }
+        $dateKey = substr($now, 0, 10);
+
+        $pdo = Database::pdo();
+        $pdo->prepare(
+            'INSERT INTO reading_sessions (user_id, book_id, date_key, duration_sec, words_read, wpm, started_at, ended_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )->execute([$user['id'], $bookId, $dateKey, $durationSec, $wordsRead, $wpm, $startedAt, $now]);
+
+        // Medianes persönliches WPM aktualisieren
+        $wStmt = $pdo->prepare(
+            'SELECT wpm FROM reading_sessions
+             WHERE user_id = ? AND wpm BETWEEN 60 AND 650 AND duration_sec >= 25
+             ORDER BY id DESC LIMIT 40'
+        );
+        $wStmt->execute([$user['id']]);
+        $wpms = array_map('intval', $wStmt->fetchAll(\PDO::FETCH_COLUMN));
+        $medianWpm = (int)($user['preferences']['personal_wpm'] ?? 230);
+        if (count($wpms) > 0) {
+            sort($wpms);
+            $mid = intdiv(count($wpms), 2);
+            $medianWpm = (count($wpms) % 2 === 1)
+                ? $wpms[$mid]
+                : (int)round(($wpms[$mid - 1] + $wpms[$mid]) / 2);
+        }
+
+        Http::json([
+            'ok' => true,
+            'personal_wpm' => $medianWpm,
+        ], 201);
+    }
+
+    /* ---------- Persönlicher Abschlussgedanke (Buch-Ausklang) ---------- */
+
+    public static function saveReflection(int $bookId): never
+    {
+        $user = Auth::requireUser();
+        BookController::findAuthorizedBook($bookId, $user);
+
+        $body = Http::jsonBody();
+        $reflection = mb_substr(trim((string)($body['reflection'] ?? '')), 0, 4000);
+        $now = Bootstrap::now();
+
+        $pdo = Database::pdo();
+        $stmt = $pdo->prepare('SELECT 1 FROM user_book_state WHERE user_id = ? AND book_id = ?');
+        $stmt->execute([$user['id'], $bookId]);
+        if ($stmt->fetchColumn()) {
+            $pdo->prepare(
+                'UPDATE user_book_state SET reflection = ?, finished_at = COALESCE(finished_at, ?), updated_at = ?
+                 WHERE user_id = ? AND book_id = ?'
+            )->execute([$reflection, $now, $now, $user['id'], $bookId]);
+        } else {
+            $pdo->prepare(
+                'INSERT INTO user_book_state (user_id, book_id, status, reflection, finished_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([$user['id'], $bookId, 'finished', $reflection, $now, $now]);
+        }
+
+        Http::json(['ok' => true, 'reflection' => $reflection]);
+    }
+
+    /* ---------- On-Demand Wörterbuch / Kurzdefinition (Wiktionary / Wikipedia) ---------- */
+
+    public static function lookupWord(): never
+    {
+        Auth::requireUser();
+        $word = trim((string)($_GET['word'] ?? ''));
+        $lang = preg_replace('/[^a-z]/', '', strtolower((string)($_GET['lang'] ?? 'de'))) ?: 'de';
+        if (strlen($lang) > 2) {
+            $lang = substr($lang, 0, 2);
+        }
+        if ($word === '' || mb_strlen($word) > 80) {
+            Http::error('Bitte ein gültiges Wort angeben.', 422);
+        }
+
+        $encoded = rawurlencode($word);
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'timeout' => 5,
+                'header' => "User-Agent: BooklyReader/1.1 (Private Reading Room)\r\nAccept: application/json\r\n",
+                'ignore_errors' => true,
+            ],
+        ]);
+
+        // 1. Wikipedia REST Summary (liefert gestochen scharfe Kurzdefinitionen & Begriffe)
+        $wikiUrl = "https://{$lang}.wikipedia.org/api/rest_v1/page/summary/{$encoded}";
+        $raw = @file_get_contents($wikiUrl, false, $ctx);
+        if (is_string($raw) && $raw !== '') {
+            $data = json_decode($raw, true);
+            if (is_array($data) && !empty($data['extract']) && ($data['type'] ?? '') !== 'https://mediawiki.org/wiki/HyperSwitch/errors/not_found') {
+                Http::json([
+                    'found' => true,
+                    'word' => (string)($data['title'] ?? $word),
+                    'summary' => mb_substr(trim((string)$data['extract']), 0, 520),
+                    'source' => strtoupper($lang) . ' Wikipedia',
+                    'url' => (string)($data['content_urls']['desktop']['page'] ?? ''),
+                ]);
+            }
+        }
+
+        // 2. Fallback: Wiktionary Action API (Plaintext-Auszug)
+        $wiktUrl = "https://{$lang}.wiktionary.org/w/api.php?" . http_build_query([
+            'action' => 'query',
+            'titles' => $word,
+            'prop' => 'extracts',
+            'exintro' => '1',
+            'explaintext' => '1',
+            'format' => 'json',
+        ]);
+        $rawW = @file_get_contents($wiktUrl, false, $ctx);
+        if (is_string($rawW) && $rawW !== '') {
+            $dataW = json_decode($rawW, true);
+            $pages = $dataW['query']['pages'] ?? [];
+            if (is_array($pages)) {
+                foreach ($pages as $pid => $page) {
+                    if ((int)$pid > 0 && !empty($page['extract'])) {
+                        Http::json([
+                            'found' => true,
+                            'word' => (string)($page['title'] ?? $word),
+                            'summary' => mb_substr(trim((string)$page['extract']), 0, 520),
+                            'source' => strtoupper($lang) . ' Wiktionary',
+                            'url' => "https://{$lang}.wiktionary.org/wiki/{$encoded}",
+                        ]);
+                    }
+                }
+            }
+        }
+
+        Http::json([
+            'found' => false,
+            'word' => $word,
+            'summary' => 'Kein Eintrag gefunden.',
+            'source' => '',
+            'url' => '',
+        ]);
     }
 }

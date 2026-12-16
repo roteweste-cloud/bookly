@@ -103,9 +103,14 @@ CREATE TABLE IF NOT EXISTS user_book_state (
     char_offset INTEGER NOT NULL DEFAULT 0,
     pdf_page INTEGER NOT NULL DEFAULT 1,
     progress REAL NOT NULL DEFAULT 0.0,
+    max_chapter_index INTEGER NOT NULL DEFAULT 0,
+    max_char_offset INTEGER NOT NULL DEFAULT 0,
+    max_pdf_page INTEGER NOT NULL DEFAULT 1,
+    max_progress REAL NOT NULL DEFAULT 0.0,
     last_read_at TEXT,
     started_at TEXT,
     finished_at TEXT,
+    reflection TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, book_id),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -140,3 +145,63 @@ CREATE INDEX IF NOT EXISTS idx_user_book_state_recent ON user_book_state(user_id
 CREATE INDEX IF NOT EXISTS idx_highlights_user_book ON highlights(user_id, book_id, chapter_index);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts(ip_address, attempted_at);
 CREATE INDEX IF NOT EXISTS idx_remember_tokens_user ON remember_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    book_id INTEGER NOT NULL,
+    chapter_index INTEGER NOT NULL DEFAULT 0,
+    char_offset INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT '',
+    excerpt TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reading_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    book_id INTEGER NOT NULL,
+    date_key TEXT NOT NULL,
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    words_read INTEGER NOT NULL DEFAULT 0,
+    wpm INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_user_book ON bookmarks(user_id, book_id, chapter_index);
+CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_date ON reading_sessions(user_id, date_key);
+CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_book ON reading_sessions(user_id, book_id);
+CREATE INDEX IF NOT EXISTS idx_highlights_book_chapter ON highlights(book_id, chapter_index);
+
+CREATE TABLE IF NOT EXISTS book_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    book_id INTEGER NOT NULL,
+    overall_rating INTEGER NOT NULL DEFAULT 0,
+    would_read_similar INTEGER NOT NULL DEFAULT 0,
+    pacing_pref TEXT NOT NULL DEFAULT 'just_right',
+    writing_style_rating INTEGER NOT NULL DEFAULT 0,
+    characters_rating INTEGER NOT NULL DEFAULT 0,
+    plot_rating INTEGER NOT NULL DEFAULT 0,
+    atmosphere_rating INTEGER NOT NULL DEFAULT 0,
+    ending_rating INTEGER NOT NULL DEFAULT 0,
+    emotional_impact INTEGER NOT NULL DEFAULT 0,
+    tone_tags_json TEXT NOT NULL DEFAULT '[]',
+    loved_elements_json TEXT NOT NULL DEFAULT '[]',
+    disliked_elements_json TEXT NOT NULL DEFAULT '[]',
+    favorite_moment TEXT NOT NULL DEFAULT '',
+    wish_for_next TEXT NOT NULL DEFAULT '',
+    general_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, book_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_feedback_user ON book_feedback(user_id, updated_at);

@@ -1,10 +1,36 @@
 import { api, apiUrl, closeModal, esc, openModal, state, toast } from './api.js';
 import { bindTopbarEvents, navigate, renderTopbar } from './app.js';
+import { cacheBookForOffline, getOfflineBookIds, removeBookFromOffline } from './offline.js';
+import { openFeedbackModal } from './feedback.js';
 
 let currentFilter = 'all';
 let currentSort = 'recent';
 let groupBySeries = false;
 let searchQuery = '';
+let offlineBookIds = new Set();
+let salonSpark = null;
+let salonSparkMode = 'mixed';
+let salonJournal = null;
+
+function openBookWithTransition(bookId, query = '') {
+    const veil = document.createElement('div');
+    veil.className = 'book-open-veil';
+    document.body.appendChild(veil);
+    requestAnimationFrame(() => veil.classList.add('active'));
+    setTimeout(() => {
+        navigate(`#/read/${bookId}${query}`);
+        setTimeout(() => veil.remove(), 180);
+    }, 170);
+}
+
+function getTimeOfDayGreeting(name) {
+    const h = new Date().getHours();
+    const n = name ? `, ${name}` : '';
+    if (h >= 5 && h < 11) return `Guten Morgen${n} – ein paar ruhige Seiten zum Start?`;
+    if (h >= 11 && h < 17) return `Willkommen im Lesezimmer${n}.`;
+    if (h >= 17 && h < 22) return `Guten Abend${n} – Zeit zum Eintauchen.`;
+    return `Spätabend-Lektüre${n} – das Licht ist gedimmt.`;
+}
 
 const LANG_NAMES = {
     de: 'Deutsch', en: 'Englisch', fr: 'Französisch', es: 'Spanisch',
@@ -78,9 +104,18 @@ export async function renderLibrary(container) {
         onAddBook: () => openAddBookModal(container),
     });
 
+    salonSparkMode = state.user?.preferences?.spark_mode || 'mixed';
     try {
-        const res = await api('/api/books');
+        const [res, offIds, sparkRes, jData] = await Promise.all([
+            api('/api/books'),
+            getOfflineBookIds().catch(() => new Set()),
+            api(`/api/spark?mode=${encodeURIComponent(salonSparkMode)}`).catch(() => ({ spark: null })),
+            api('/api/journal').catch(() => null),
+        ]);
         state.books = res.books || [];
+        offlineBookIds = offIds;
+        salonSpark = sparkRes?.spark || null;
+        salonJournal = jData;
     } catch (err) {
         toast(err.message);
         return;
@@ -131,7 +166,8 @@ function paintLibraryBody(container) {
     let heroHtml = '';
     if (heroBook) {
         const pct = Math.round((heroBook.state.progress || 0) * 100);
-        const isStarted = heroBook.state.last_read_at || pct > 0;
+        const maxPct = Math.round(Math.max(heroBook.state.max_progress || 0, heroBook.state.progress || 0) * 100);
+        const isStarted = heroBook.state.last_read_at || pct > 0 || maxPct > 0;
         const readTime = formatReadingTime(heroBook.word_count, heroBook.state.progress || 0);
         heroHtml = `
             <section class="hero-stage">
@@ -141,7 +177,7 @@ function paintLibraryBody(container) {
                         <img src="${esc(heroBook.cover_url)}" alt="${esc(heroBook.title)}">
                     </div>
                 </div>
-                <div>
+                <div class="hero-body">
                     <div class="hero-eyebrow">${isStarted ? 'Gerade aufgeschlagen' : 'Bereit zum Lesen'}</div>
                     <h1 class="hero-title">${esc(heroBook.title)}</h1>
                     <p class="hero-author">
@@ -151,16 +187,19 @@ function paintLibraryBody(container) {
                     <div class="hero-progress-wrap">
                         <div class="hero-progress-meta">
                             <span>${heroBook.format === 'pdf' ? `PDF · Seite ${heroBook.state.pdf_page}` : (heroBook.chapter_count ? `Kapitel ${(heroBook.state.chapter_index || 0) + 1} von ${heroBook.chapter_count}` : 'Bereit')}${readTime ? ` · ${readTime}` : ''}</span>
-                            <span>${pct} %</span>
+                            <span>${pct} %${maxPct > pct + 1 ? ` · Max ${maxPct} %` : ''}</span>
                         </div>
-                        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+                        <div class="progress-track">
+                            ${maxPct > pct + 1 ? `<div class="progress-fill-max" style="width:${maxPct}%"></div>` : ''}
+                            <div class="progress-fill" style="width:${pct}%"></div>
+                        </div>
                     </div>
                     <div class="hero-actions">
                         <button class="btn btn-primary" data-open-book="${heroBook.id}">
                             ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
                         </button>
-                        <button class="btn" data-book-dossier="${heroBook.id}">Buchdetails</button>
-                        ${heroBook.can_edit ? `<button class="btn btn-ghost" data-share-book="${heroBook.id}">Link teilen</button>` : ''}
+                        <button class="btn" data-book-dossier="${heroBook.id}">Details</button>
+                        ${heroBook.can_edit ? `<button class="btn btn-ghost hero-share-btn" data-share-book="${heroBook.id}">Link teilen</button>` : ''}
                     </div>
                 </div>
             </section>
@@ -210,8 +249,57 @@ function paintLibraryBody(container) {
         contentHtml = `<div class="books-grid">${books.map(renderBookCard).join('')}</div>`;
     }
 
+    let greetingHtml = '';
+    if (!searchQuery && currentFilter === 'all' && state.user) {
+        const todayMin = salonJournal?.today_minutes ?? 0;
+        const goalMin = salonJournal?.daily_goal_min ?? 15;
+        greetingHtml = `
+            <div class="salon-greeting-bar">
+                <span class="salon-greeting-text">${esc(getTimeOfDayGreeting(state.user.display_name))}</span>
+                <a class="salon-goal-pill" href="#/journal" title="Lese-Tagebuch öffnen">
+                    <span>Heute: <strong>${todayMin} / ${goalMin} Min.</strong></span>
+                </a>
+            </div>
+        `;
+    }
+
+    let sparkHtml = '';
+    if (!searchQuery && currentFilter === 'all' && salonSpark) {
+        const isTeaser = salonSpark.kind === 'teaser';
+        const eyebrow = isTeaser
+            ? 'Ausblick · Kommendes Kapitel'
+            : 'Funken aus deiner Bibliothek';
+        const openQuery = (!isTeaser && salonSpark.chapter_index !== undefined)
+            ? `?ch=${salonSpark.chapter_index}&off=${salonSpark.start_offset || 0}`
+            : '';
+        sparkHtml = `
+            <section class="spark-card ${isTeaser ? 'is-teaser' : ''}" id="salon-spark">
+                <div class="spark-header">
+                    <div class="hero-eyebrow" style="margin:0">${eyebrow}</div>
+                    <div class="spark-mode-pills" role="group" aria-label="Funken-Modus">
+                        <button class="spark-mode-btn ${salonSparkMode === 'highlights' ? 'active' : ''}" data-spark-mode="highlights" type="button">Zitate</button>
+                        <button class="spark-mode-btn ${salonSparkMode === 'teaser' ? 'active' : ''}" data-spark-mode="teaser" type="button">Ausblick</button>
+                        <button class="spark-mode-btn ${salonSparkMode === 'mixed' ? 'active' : ''}" data-spark-mode="mixed" type="button">Mix</button>
+                    </div>
+                </div>
+                <p class="spark-quote">„${esc(salonSpark.quote_exact)}“</p>
+                <div class="spark-footer">
+                    <div class="spark-meta">
+                        <strong>${esc(salonSpark.book_title)}</strong>${salonSpark.book_author ? ` · ${esc(salonSpark.book_author)}` : ''}${salonSpark.chapter_title ? ` · <span>${esc(salonSpark.chapter_title)}${isTeaser ? ' (kommt als Nächstes)' : ''}</span>` : ''}
+                    </div>
+                    <div class="spark-actions">
+                        <button class="btn btn-ghost btn-sm" id="btn-next-spark" type="button" title="Neuen Funken ziehen">↻ Neuer Funke</button>
+                        <button class="btn btn-sm" data-open-spark-book="${salonSpark.book_id}" data-open-spark-q="${esc(openQuery)}" type="button">${isTeaser ? 'Weiterlesen →' : 'Öffnen'}</button>
+                    </div>
+                </div>
+            </section>
+        `;
+    }
+
     main.innerHTML = `
+        ${greetingHtml}
         ${heroHtml}
+        ${sparkHtml}
         <div class="library-toolbar">
             <div class="filter-pills">
                 ${filters.map(([k, label]) => `
@@ -245,8 +333,35 @@ function paintLibraryBody(container) {
     });
     main.querySelector('#empty-add-book')?.addEventListener('click', () => openAddBookModal(container));
 
+    const fetchFreshSpark = async (mode = salonSparkMode) => {
+        try {
+            const ex = salonSpark?.spark_key ? `&exclude=${encodeURIComponent(salonSpark.spark_key)}` : '';
+            const res = await api(`/api/spark?mode=${encodeURIComponent(mode)}${ex}`);
+            if (res?.spark) {
+                salonSpark = res.spark;
+                paintLibraryBody(container);
+            } else {
+                toast('Noch keine passenden Zitate oder Kapitel gefunden.');
+            }
+        } catch { /* silent */ }
+    };
+
+    main.querySelector('#btn-next-spark')?.addEventListener('click', () => fetchFreshSpark(salonSparkMode));
+    main.querySelectorAll('[data-spark-mode]').forEach(btn => btn.addEventListener('click', async () => {
+        const nextMode = btn.dataset.sparkMode;
+        salonSparkMode = nextMode;
+        if (state.user) {
+            state.user.preferences = { ...(state.user.preferences || {}), spark_mode: nextMode };
+            api('/api/user/preferences', { method: 'PUT', body: { spark_mode: nextMode } }).catch(() => {});
+        }
+        await fetchFreshSpark(nextMode);
+    }));
+    main.querySelectorAll('[data-open-spark-book]').forEach(el => el.addEventListener('click', () => {
+        openBookWithTransition(el.dataset.openSparkBook, el.dataset.openSparkQ || '');
+    }));
+
     main.querySelectorAll('[data-open-book]').forEach(el => el.addEventListener('click', () => {
-        navigate(`#/read/${el.dataset.openBook}`);
+        openBookWithTransition(el.dataset.openBook);
     }));
     main.querySelectorAll('[data-book-dossier]').forEach(el => el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -267,6 +382,7 @@ function paintLibraryBody(container) {
 
 function renderBookCard(b) {
     const pct = Math.round((b.state.progress || 0) * 100);
+    const maxPct = Math.round(Math.max(b.state.max_progress || 0, b.state.progress || 0) * 100);
     const fmtLabel = b.format === 'mdzip' ? 'MD·ZIP' : b.format.toUpperCase();
     const isFinished = b.state.status === 'finished';
     const timeShort = b.word_count ? formatReadingTime(b.word_count, 0) : '';
@@ -286,7 +402,10 @@ function renderBookCard(b) {
                 </div>
                 <div class="book-shelf-ledge" aria-hidden="true"></div>
             </div>
-            <div class="book-card-progress"><span style="width:${pct}%"></span></div>
+            <div class="book-card-progress">
+                ${maxPct > pct + 1 ? `<span class="book-card-progress-max" style="width:${maxPct}%"></span>` : ''}
+                <span style="width:${pct}%"></span>
+            </div>
             <h3 class="book-card-title" data-book-dossier="${b.id}" title="${esc(b.title)}">${esc(b.title)}</h3>
             <p class="book-card-author">${esc(b.author || 'Unbekannter Autor')}</p>
             <div class="book-card-meta">
@@ -414,7 +533,11 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
         <div id="tab-overview">
             ${(() => {
                 const pct = Math.round((book.state.progress || 0) * 100);
-                const isStarted = book.state.last_read_at || pct > 0;
+                const maxPct = Math.round(Math.max(book.state.max_progress || 0, book.state.progress || 0) * 100);
+                const maxCh = book.state.max_chapter_index ?? (book.state.chapter_index || 0);
+                const curCh = book.state.chapter_index || 0;
+                const hasFurthestAhead = book.format !== 'pdf' && (maxCh > curCh || maxPct > pct + 1);
+                const isStarted = book.state.last_read_at || pct > 0 || maxPct > 0;
                 const readTime = formatReadingTime(book.word_count, book.state.progress || 0);
                 const fmtLabel = book.format === 'mdzip' ? 'MD·ZIP' : book.format.toUpperCase();
                 const wordsStr = book.word_count ? book.word_count.toLocaleString('de-DE') : '–';
@@ -435,14 +558,21 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                 return `
                     <div class="dossier-grid">
                         <div class="dossier-cover-col">
-                            <div class="book-3d">
+                            <div class="book-3d dossier-cover-3d">
                                 <div class="book-cover-frame"><img src="${esc(book.cover_url)}" alt="${esc(book.title)}"></div>
                             </div>
-                            <button class="btn btn-primary" id="btn-open-now" style="width:100%">
-                                ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
-                            </button>
+                            <div class="dossier-cover-cta">
+                                <button class="btn btn-primary" id="btn-open-now" style="width:100%">
+                                    ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
+                                </button>
+                                ${hasFurthestAhead ? `
+                                    <button class="btn btn-sm" id="btn-open-max" style="width:100%">
+                                        » Weitester Stand (${maxPct} %)
+                                    </button>
+                                ` : ''}
+                            </div>
                         </div>
-                        <div>
+                        <div class="dossier-body-col">
                             ${book.subtitle ? `<p class="dossier-subtitle">${esc(book.subtitle)}</p>` : ''}
                             <div class="dossier-author-row">
                                 <strong>${esc(book.author || 'Unbekannter Autor')}</strong>
@@ -451,10 +581,18 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
 
                             <div class="dossier-progress-box">
                                 <div class="hero-progress-meta">
-                                    <span>${book.format === 'pdf' ? `PDF · Seite ${book.state.pdf_page}` : (book.chapter_count ? `Kapitel ${(book.state.chapter_index || 0) + 1} von ${book.chapter_count}` : 'Bereit')}${readTime ? ` · ${readTime}` : ''}</span>
+                                    <span>${book.format === 'pdf' ? `PDF · Seite ${book.state.pdf_page}` : (book.chapter_count ? `Aktuell: Kap. ${curCh + 1} von ${book.chapter_count}` : 'Bereit')}${readTime ? ` · ${readTime}` : ''}</span>
                                     <strong>${pct} %</strong>
                                 </div>
-                                <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+                                <div class="progress-track">
+                                    ${hasFurthestAhead ? `<div class="progress-fill-max" style="width:${maxPct}%"></div>` : ''}
+                                    <div class="progress-fill" style="width:${pct}%"></div>
+                                </div>
+                                ${hasFurthestAhead ? `
+                                    <div class="dossier-furthest-note">
+                                        Weitester Lesestand: Kap. ${maxCh + 1} (${maxPct} %)
+                                    </div>
+                                ` : ''}
                             </div>
 
                             ${book.description ? `<p class="dossier-desc">${esc(book.description)}</p>` : ''}
@@ -489,7 +627,16 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                                 </label>
                             </div>
 
+                            ${book.state?.reflection ? `
+                                <div class="cp-note" style="margin:10px 0">
+                                    <strong style="font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:var(--accent)">Mein Abschlussgedanke</strong><br>
+                                    ${esc(book.state.reflection)}
+                                </div>
+                            ` : ''}
+
                             <div class="dossier-actions">
+                                <button class="btn btn-sm" id="btn-book-feedback" type="button">${book.has_feedback ? `★ Feedback (${book.user_rating}/5)` : '★ Roman-Feedback'}</button>
+                                ${book.format !== 'pdf' ? `<button class="btn btn-sm" id="btn-toggle-offline" type="button">${offlineBookIds.has(book.id) ? 'Offline ✓ (entfernen)' : 'Für Reise offline sichern'}</button>` : ''}
                                 ${canEdit ? `<button class="btn btn-sm" id="btn-jump-share" type="button">Link teilen</button>` : ''}
                                 <a class="btn btn-sm" href="${apiUrl(`/api/books/${book.id}/file?download=1`)}" target="_blank">Original laden</a>
                                 ${canEdit ? `<button class="btn btn-danger btn-sm" id="btn-delete-book" style="margin-left:auto">Löschen</button>` : ''}
@@ -588,7 +735,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                 <div id="share-users-list" style="display:${book.visibility === 'selected' ? 'block' : 'none'};margin-bottom:14px">
                     <div style="font-size:13px;color:var(--ink-muted)">Mitglieder werden geladen…</div>
                 </div>
-                <p style="font-size:12px;color:var(--ink-muted)">Hinweis: Lesefortschritt, Markierungen und Notizen bleiben immer strikt persönlich pro Benutzer.</p>
+                <p style="font-size:12px;color:var(--ink-muted)">Hinweis: Dein Lesefortschritt bleibt immer privat. Markierungen & Notizen können von geteilten Mitgliedern dezent mitgelesen (und in den Leseoptionen ausgeblendet) werden.</p>
                 <div class="modal-footer"><button class="btn btn-primary" type="submit">Freigabe speichern</button></div>
             </form>
         </div>
@@ -620,11 +767,44 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             }
 
             modal.querySelector('#btn-jump-share')?.addEventListener('click', () => switchTab('share'));
+            modal.querySelector('#btn-book-feedback')?.addEventListener('click', () => {
+                closeModal();
+                openFeedbackModal(book, { onSaved: () => renderLibrary(container) });
+            });
 
             modal.querySelector('#btn-open-now').onclick = () => {
                 closeModal();
-                navigate(`#/read/${book.id}`);
+                openBookWithTransition(book.id);
             };
+            modal.querySelector('#btn-open-max')?.addEventListener('click', () => {
+                closeModal();
+                openBookWithTransition(book.id, '?pos=max');
+            });
+            modal.querySelector('#btn-toggle-offline')?.addEventListener('click', async (e) => {
+                const btn = e.currentTarget;
+                if (offlineBookIds.has(book.id)) {
+                    await removeBookFromOffline(book.id);
+                    offlineBookIds.delete(book.id);
+                    btn.textContent = 'Für Reise offline sichern';
+                    toast('Offline-Kopie entfernt.');
+                } else {
+                    btn.disabled = true;
+                    btn.textContent = 'Wird gesichert…';
+                    try {
+                        const n = await cacheBookForOffline(book.id, (cur, tot) => {
+                            btn.textContent = `Sichere ${cur}/${tot}…`;
+                        });
+                        offlineBookIds.add(book.id);
+                        btn.textContent = 'Offline ✓ (entfernen)';
+                        toast(`„${book.title}“ (${n} Kapitel) offline bereit.`);
+                    } catch {
+                        btn.textContent = 'Für Reise offline sichern';
+                        toast('Offline-Sicherung fehlgeschlagen.');
+                    } finally {
+                        btn.disabled = false;
+                    }
+                }
+            });
 
             const saveUserState = async () => {
                 await api(`/api/books/${book.id}/state`, {

@@ -7,10 +7,12 @@ require_once dirname(__DIR__) . '/app/Bootstrap.php';
 use Bookly\Auth;
 use Bookly\Bootstrap;
 use Bookly\Database;
+use Bookly\Controllers\JournalController;
 use Bookly\Services\AutoCoverService;
 use Bookly\Services\BookIngestService;
 use Bookly\Services\HtmlSanitizer;
 use Bookly\Services\MarkdownParser;
+use Bookly\Services\TasteProfileService;
 use Bookly\Services\ZipReader;
 
 $passed = 0;
@@ -131,6 +133,92 @@ foreach (['classic', 'editorial', 'linen', 'minimal'] as $preset) {
     $svg = AutoCoverService::renderSvg(['title' => 'Testtitel', 'author' => 'Autor', 'cover_preset' => $preset]);
     assertTrue(str_starts_with($svg, '<svg') && str_contains($svg, 'Testtitel'), "Auto-Cover Preset '{$preset}' erzeugt gültiges SVG");
 }
+
+// 9. Kindle-artiges Fortschritts-Schema (max_chapter_index, max_char_offset, max_pdf_page, max_progress)
+$cols = array_column($pdo->query('PRAGMA table_info(user_book_state)')->fetchAll(), 'name');
+assertTrue(
+    in_array('max_chapter_index', $cols, true)
+        && in_array('max_char_offset', $cols, true)
+        && in_array('max_pdf_page', $cols, true)
+        && in_array('max_progress', $cols, true),
+    'user_book_state enthält alle max_*-Spalten für den weitesten Lesestand'
+);
+$pdo->prepare(
+    'INSERT INTO user_book_state (user_id, book_id, status, chapter_index, char_offset, pdf_page, progress, max_chapter_index, max_char_offset, max_pdf_page, max_progress, last_read_at, started_at, updated_at)
+     VALUES (?, ?, ?, 1, 200, 1, 0.75, 1, 200, 1, 0.75, ?, ?, ?)'
+)->execute([$aliceId, (int)$mdBook['id'], 'reading', $now, $now, $now]);
+$stateRow = $pdo->query("SELECT * FROM user_book_state WHERE user_id = {$aliceId} AND book_id = " . (int)$mdBook['id'])->fetch();
+assertTrue(
+    (int)$stateRow['max_chapter_index'] === 1 && (int)$stateRow['max_char_offset'] === 200 && abs((float)$stateRow['max_progress'] - 0.75) < 0.001,
+    'Weitester Lesestand wird korrekt in user_book_state gespeichert'
+);
+
+// 10. Schema v4: bookmarks, reading_sessions & user_book_state.reflection
+assertTrue(in_array('reflection', $cols, true), 'user_book_state enthält Spalte reflection (Schema v4)');
+$tables = array_column($pdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name');
+assertTrue(in_array('bookmarks', $tables, true), 'Tabelle bookmarks existiert (Schema v4)');
+assertTrue(in_array('reading_sessions', $tables, true), 'Tabelle reading_sessions existiert (Schema v4)');
+
+$pdo->prepare('INSERT INTO bookmarks (user_id, book_id, chapter_index, char_offset, label, excerpt, created_at) VALUES (?, ?, 0, 120, ?, ?, ?)')
+    ->execute([$aliceId, (int)$mdBook['id'], 'Seite 3', 'Auszug...', $now]);
+$bmCount = (int)$pdo->query("SELECT COUNT(*) FROM bookmarks WHERE user_id = {$aliceId}")->fetchColumn();
+assertTrue($bmCount === 1, 'Seiden-Lesezeichen werden in bookmarks gespeichert');
+
+$pdo->prepare('INSERT INTO reading_sessions (user_id, book_id, date_key, duration_sec, words_read, wpm, started_at, ended_at) VALUES (?, ?, ?, 600, 2400, 240, ?, ?)')
+    ->execute([$aliceId, (int)$mdBook['id'], date('Y-m-d'), $now, $now]);
+$rsWpm = (int)$pdo->query("SELECT wpm FROM reading_sessions WHERE user_id = {$aliceId} LIMIT 1")->fetchColumn();
+assertTrue($rsWpm === 240, 'Lese-Sitzungen & WPM werden in reading_sessions gespeichert');
+
+$pdo->prepare('UPDATE user_book_state SET reflection = ? WHERE user_id = ? AND book_id = ?')
+    ->execute(['Wunderbares Buch über das tiefe Lesen.', $aliceId, (int)$mdBook['id']]);
+$refl = (string)$pdo->query("SELECT reflection FROM user_book_state WHERE user_id = {$aliceId} AND book_id = " . (int)$mdBook['id'])->fetchColumn();
+assertTrue($refl === 'Wunderbares Buch über das tiefe Lesen.', 'Abschlussgedanke (reflection) wird in user_book_state gespeichert');
+
+// 11. Schema v5: book_feedback, TasteProfileService (.md-Erzeugung) & Bibliotheks-Empfehlungen
+assertTrue(in_array('book_feedback', $tables, true), 'Tabelle book_feedback existiert (Schema v5)');
+
+$pdo->prepare(
+    'INSERT INTO book_feedback (
+        user_id, book_id, overall_rating, would_read_similar, pacing_pref,
+        writing_style_rating, characters_rating, plot_rating, atmosphere_rating, ending_rating, emotional_impact,
+        tone_tags_json, loved_elements_json, disliked_elements_json,
+        favorite_moment, wish_for_next, general_notes, created_at, updated_at
+     ) VALUES (?, ?, 5, 5, ?, 5, 5, 4, 5, 4, 5, ?, ?, ?, ?, ?, ?, ?, ?)'
+)->execute([
+    $aliceId,
+    (int)$mdBook['id'],
+    'just_right',
+    json_encode(['Atmosphärisch', 'Tiefgründig'], JSON_UNESCAPED_UNICODE),
+    json_encode(['Starke Dialoge', 'Komplexe Figuren'], JSON_UNESCAPED_UNICODE),
+    json_encode(['Zu hektisch'], JSON_UNESCAPED_UNICODE),
+    'Die stille Szene in der Bibliothek.',
+    'Gerne noch mehr ruhige Charaktertiefe.',
+    'Ein außergewöhnlich stimmungsvoller Roman.',
+    $now,
+    $now,
+]);
+
+// Zweites ähnliches Buch (ungelesen, gleicher Tag & Autor) für Bibliotheks-Empfehlungen anlegen
+$mdSimilar = "---\ntitle: Der zweite Lesesaal\nauthor: Clara Lind\ntags: [Essay, Literatur]\n---\n\n# Auftakt\n\nEin weiteres atmosphärisches Kapitel über Bücher und Zeit.\n";
+$simBook = BookIngestService::ingestMarkdownText($aliceId, $mdSimilar);
+
+$aliceFull = ['id' => $aliceId, 'username' => 'alice', 'display_name' => 'Alice', 'role' => 'admin'];
+$mdInfo = TasteProfileService::regenerateMarkdownForUser($aliceFull);
+assertTrue(is_file($mdInfo['path']) && str_contains($mdInfo['markdown'], 'Atmosphärisch') && str_contains($mdInfo['markdown'], 'Ein außergewöhnlich stimmungsvoller Roman.'), 'TasteProfileService erzeugt & aktualisiert Benutzer-Geschmacks-Markdown (.md)');
+
+$styleData = TasteProfileService::buildStyleData($aliceFull);
+assertTrue(count($styleData['favorite_books']) >= 1 && (int)$styleData['favorite_books'][0]['id'] === (int)$mdBook['id'], 'Mein-Stil-Ranking ermittelt Lieblingsroman aus Feedback + Lesezeit');
+assertTrue(count($styleData['library_recommendations']) >= 1 && (int)$styleData['library_recommendations'][0]['id'] === (int)$simBook['id'], 'Mein-Stil-Empfehlungen finden ähnliches ungelesenes Buch in der Bibliothek');
+
+// 12. Ausblick-Funke (kommendes Kapitel)
+$mdLong = "---\ntitle: Zukunftsroman\nauthor: Test\n---\n\n# Kapitel 1\n\nDies ist der Anfang des Buches mit genügend Text.\n\n# Kapitel 2\n\nAls der Nebel über den alten Hafen zog, hörte Mara zum ersten Mal das leise Läuten der versunkenen Glocke. Niemand im Dorf wollte ihr glauben, doch sie wusste genau, was unter dem Wasser wartete.\n";
+$teaserBook = BookIngestService::ingestMarkdownText($aliceId, $mdLong);
+$pdo->prepare(
+    'INSERT INTO user_book_state (user_id, book_id, status, chapter_index, char_offset, progress, max_chapter_index, max_char_offset, max_progress, last_read_at, updated_at)
+     VALUES (?, ?, ?, 0, 10, 0.2, 0, 10, 0.2, ?, ?)'
+)->execute([$aliceId, (int)$teaserBook['id'], 'reading', '2099-01-01 00:00:00', $now]);
+$teaser = JournalController::pickUpcomingChapterTeaser($aliceId);
+assertTrue($teaser !== null && $teaser['kind'] === 'teaser' && (int)$teaser['chapter_index'] === 1 && (str_contains($teaser['quote_exact'], 'Nebel') || str_contains($teaser['quote_exact'], 'Dorf')), 'Ausblick-Funke zieht spoilerarmes Zitat aus dem kommenden Kapitel');
 
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

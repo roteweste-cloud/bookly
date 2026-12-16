@@ -39,6 +39,7 @@ final class Bootstrap
                 'charset' => 'utf8mb4',
             ],
             'storage_path' => self::$rootDir . '/storage',
+            'taste_profile_dir' => null,
             'max_upload_bytes' => 64 * 1024 * 1024,
             'debug' => false,
         ];
@@ -57,7 +58,7 @@ final class Bootstrap
 
         // Speicherverzeichnisse sicherstellen
         $storage = self::storagePath();
-        foreach ([$storage, "$storage/books", "$storage/covers", "$storage/tmp"] as $dir) {
+        foreach ([$storage, "$storage/books", "$storage/covers", "$storage/tmp", self::tasteProfileDir()] as $dir) {
             if (!is_dir($dir)) {
                 @mkdir($dir, 0750, true);
             }
@@ -76,6 +77,15 @@ final class Bootstrap
     {
         $base = rtrim((string)(self::$config['storage_path'] ?? (self::$rootDir . '/storage')), '/\\');
         return $sub === '' ? $base : $base . '/' . ltrim($sub, '/\\');
+    }
+
+    public static function tasteProfileDir(): string
+    {
+        $custom = trim((string)(self::$config['taste_profile_dir'] ?? ''));
+        if ($custom !== '') {
+            return rtrim($custom, '/\\');
+        }
+        return self::storagePath('taste-profiles');
     }
 
     public static function now(): string

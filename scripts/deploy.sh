@@ -64,7 +64,7 @@ ssh "${SSH_OPTS[@]}" "$USER_@$HOST" "set -e
   rm -rf assets
   tar -xzf ~/bookly-release.tgz --no-same-owner
   rm -f ~/bookly-release.tgz
-  mkdir -p storage/books storage/covers storage/tmp"
+  mkdir -p storage/books storage/covers storage/tmp storage/taste-profiles"
 
 echo "== 5/5 Live-Prüfung"
 URL="$(val URL)"; URL="${URL:-https://lireo.de/bookly/}"

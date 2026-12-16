@@ -1,0 +1,13 @@
+Bookly – Authentische Natur- & Hintergrundgeräusche (assets/audio)
+==================================================================
+
+Alle Audiodateien stammen aus dem Open-Source-Projekt Moodist (https://github.com/remvze/moodist),
+dessen kuratierte Feldaufnahmen unter der Creative Commons Zero (CC0) bzw. Pixabay Content License
+frei und lizenzkostenfrei nutzbar sind:
+
+- rain.mp3      <- rain/light-rain.mp3        (Sanfter Regen)
+- fireplace.mp3 <- nature/campfire.mp3        (Warmes Kaminfeuer)
+- forest.mp3    <- nature/wind-in-trees.mp3   (Wald & Wind)
+- ocean.mp3     <- nature/waves.mp3           (Meeresrauschen)
+- train.mp3     <- transport/train.mp3        (Nachtzug)
+- night.mp3     <- animals/crickets.mp3       (Sommernacht)

@@ -104,7 +104,7 @@ final class Database
             // Standard-Einstellungen setzen
             self::setSetting('site_name', 'Bookly – Privates Lesezimmer');
             self::setSetting('allow_access_requests', '0');
-            self::setSetting('schema_version', '2');
+            self::setSetting('schema_version', '4');
         }
 
         self::migrateSchema($pdo);
@@ -135,6 +135,196 @@ final class Database
             }
             self::setSetting('schema_version', '2');
         }
+
+        // Migration v3: Weitester Lesestand (Kindle-Prinzip) in user_book_state
+        $hasMaxProgress = false;
+        if (self::$driver === 'mysql') {
+            $stmt = $pdo->query("SHOW COLUMNS FROM user_book_state LIKE 'max_progress'");
+            $hasMaxProgress = (bool)$stmt->fetch();
+        } else {
+            $stmt = $pdo->query('PRAGMA table_info(user_book_state)');
+            foreach ($stmt->fetchAll() as $col) {
+                if (($col['name'] ?? '') === 'max_progress') {
+                    $hasMaxProgress = true;
+                    break;
+                }
+            }
+        }
+
+        if (!$hasMaxProgress) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_chapter_index INT NOT NULL DEFAULT 0 AFTER progress');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_char_offset INT NOT NULL DEFAULT 0 AFTER max_chapter_index');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_pdf_page INT NOT NULL DEFAULT 1 AFTER max_char_offset');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_progress DOUBLE NOT NULL DEFAULT 0.0 AFTER max_pdf_page');
+            } else {
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_chapter_index INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_char_offset INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_pdf_page INTEGER NOT NULL DEFAULT 1');
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN max_progress REAL NOT NULL DEFAULT 0.0');
+            }
+            $pdo->exec(
+                'UPDATE user_book_state
+                 SET max_chapter_index = chapter_index,
+                     max_char_offset = char_offset,
+                     max_pdf_page = pdf_page,
+                     max_progress = progress'
+            );
+            self::setSetting('schema_version', '3');
+        }
+
+        // Migration v4: Lesezeichen (bookmarks), Lese-Sitzungen (reading_sessions) & Buch-Reflexion
+        $hasReflection = false;
+        if (self::$driver === 'mysql') {
+            $stmt = $pdo->query("SHOW COLUMNS FROM user_book_state LIKE 'reflection'");
+            $hasReflection = (bool)$stmt->fetch();
+        } else {
+            $stmt = $pdo->query('PRAGMA table_info(user_book_state)');
+            foreach ($stmt->fetchAll() as $col) {
+                if (($col['name'] ?? '') === 'reflection') {
+                    $hasReflection = true;
+                    break;
+                }
+            }
+        }
+        if (!$hasReflection) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN reflection TEXT NULL AFTER finished_at');
+            } else {
+                $pdo->exec("ALTER TABLE user_book_state ADD COLUMN reflection TEXT NOT NULL DEFAULT ''");
+            }
+        }
+
+        if (self::$driver === 'mysql') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    book_id INT NOT NULL,
+                    chapter_index INT NOT NULL DEFAULT 0,
+                    char_offset INT NOT NULL DEFAULT 0,
+                    label VARCHAR(160) NOT NULL DEFAULT '',
+                    excerpt VARCHAR(280) NOT NULL DEFAULT '',
+                    created_at DATETIME NOT NULL,
+                    INDEX idx_bookmarks_user_book (user_id, book_id, chapter_index),
+                    CONSTRAINT fk_bm_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_bm_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_sessions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    book_id INT NOT NULL,
+                    date_key VARCHAR(10) NOT NULL,
+                    duration_sec INT NOT NULL DEFAULT 0,
+                    words_read INT NOT NULL DEFAULT 0,
+                    wpm INT NOT NULL DEFAULT 0,
+                    started_at DATETIME NOT NULL,
+                    ended_at DATETIME NOT NULL,
+                    INDEX idx_reading_sessions_user_date (user_id, date_key),
+                    INDEX idx_reading_sessions_user_book (user_id, book_id),
+                    CONSTRAINT fk_rs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_rs_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    book_id INTEGER NOT NULL,
+                    chapter_index INTEGER NOT NULL DEFAULT 0,
+                    char_offset INTEGER NOT NULL DEFAULT 0,
+                    label TEXT NOT NULL DEFAULT '',
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    book_id INTEGER NOT NULL,
+                    date_key TEXT NOT NULL,
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    words_read INTEGER NOT NULL DEFAULT 0,
+                    wpm INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_bookmarks_user_book ON bookmarks(user_id, book_id, chapter_index)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_date ON reading_sessions(user_id, date_key)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_book ON reading_sessions(user_id, book_id)');
+        }
+
+        // Migration v5: Ausführliches Roman-Feedback (book_feedback) & Index für geteilte Markierungen
+        if (self::$driver === 'mysql') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS book_feedback (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    book_id INT NOT NULL,
+                    overall_rating TINYINT NOT NULL DEFAULT 0,
+                    would_read_similar TINYINT NOT NULL DEFAULT 0,
+                    pacing_pref VARCHAR(20) NOT NULL DEFAULT 'just_right',
+                    writing_style_rating TINYINT NOT NULL DEFAULT 0,
+                    characters_rating TINYINT NOT NULL DEFAULT 0,
+                    plot_rating TINYINT NOT NULL DEFAULT 0,
+                    atmosphere_rating TINYINT NOT NULL DEFAULT 0,
+                    ending_rating TINYINT NOT NULL DEFAULT 0,
+                    emotional_impact TINYINT NOT NULL DEFAULT 0,
+                    tone_tags_json TEXT NOT NULL,
+                    loved_elements_json TEXT NOT NULL,
+                    disliked_elements_json TEXT NOT NULL,
+                    favorite_moment TEXT NOT NULL,
+                    wish_for_next TEXT NOT NULL,
+                    general_notes TEXT NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_book_feedback_user_book (user_id, book_id),
+                    INDEX idx_book_feedback_user (user_id, updated_at),
+                    CONSTRAINT fk_fb_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_fb_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS book_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    book_id INTEGER NOT NULL,
+                    overall_rating INTEGER NOT NULL DEFAULT 0,
+                    would_read_similar INTEGER NOT NULL DEFAULT 0,
+                    pacing_pref TEXT NOT NULL DEFAULT 'just_right',
+                    writing_style_rating INTEGER NOT NULL DEFAULT 0,
+                    characters_rating INTEGER NOT NULL DEFAULT 0,
+                    plot_rating INTEGER NOT NULL DEFAULT 0,
+                    atmosphere_rating INTEGER NOT NULL DEFAULT 0,
+                    ending_rating INTEGER NOT NULL DEFAULT 0,
+                    emotional_impact INTEGER NOT NULL DEFAULT 0,
+                    tone_tags_json TEXT NOT NULL DEFAULT '[]',
+                    loved_elements_json TEXT NOT NULL DEFAULT '[]',
+                    disliked_elements_json TEXT NOT NULL DEFAULT '[]',
+                    favorite_moment TEXT NOT NULL DEFAULT '',
+                    wish_for_next TEXT NOT NULL DEFAULT '',
+                    general_notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, book_id),
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_book_feedback_user ON book_feedback(user_id, updated_at)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_highlights_book_chapter ON highlights(book_id, chapter_index)');
+        }
+        self::setSetting('schema_version', '5');
     }
 
     public static function getSetting(string $key, string $default = ''): string

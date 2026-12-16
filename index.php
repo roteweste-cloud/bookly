@@ -10,6 +10,8 @@ use Bookly\Http;
 use Bookly\Controllers\AdminController;
 use Bookly\Controllers\AuthController;
 use Bookly\Controllers\BookController;
+use Bookly\Controllers\FeedbackController;
+use Bookly\Controllers\JournalController;
 use Bookly\Controllers\MetadataController;
 use Bookly\Controllers\ReaderController;
 
@@ -178,6 +180,54 @@ if (str_starts_with($path, '/api/')) {
         if (preg_match('#^/api/books/(\d+)/search$#', $path, $m) && $method === 'GET') {
             ReaderController::search((int)$m[1]);
         }
+        if (preg_match('#^/api/books/(\d+)/bookmarks$#', $path, $m)) {
+            $bookId = (int)$m[1];
+            if ($method === 'GET') {
+                ReaderController::listBookmarks($bookId);
+            }
+            if ($method === 'POST') {
+                ReaderController::createBookmark($bookId);
+            }
+        }
+        if (preg_match('#^/api/bookmarks/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            ReaderController::deleteBookmark((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/sessions$#', $path, $m) && $method === 'POST') {
+            ReaderController::recordSession((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/reflection$#', $path, $m) && ($method === 'PUT' || $method === 'POST')) {
+            ReaderController::saveReflection((int)$m[1]);
+        }
+        if ($path === '/api/lookup' && $method === 'GET') {
+            ReaderController::lookupWord();
+        }
+        if ($path === '/api/journal' && $method === 'GET') {
+            JournalController::overview();
+        }
+        if ($path === '/api/highlights/all' && $method === 'GET') {
+            JournalController::allHighlights();
+        }
+        if ($path === '/api/spark' && $method === 'GET') {
+            JournalController::spark();
+        }
+        if (preg_match('#^/api/books/(\d+)/feedback$#', $path, $m)) {
+            $bookId = (int)$m[1];
+            if ($method === 'GET') {
+                FeedbackController::show($bookId);
+            }
+            if ($method === 'PUT' || $method === 'POST') {
+                FeedbackController::save($bookId);
+            }
+        }
+        if ($path === '/api/profile/style' && $method === 'GET') {
+            FeedbackController::styleOverview();
+        }
+        if ($path === '/api/profile/discover' && $method === 'GET') {
+            FeedbackController::discoverExternal();
+        }
+        if ($path === '/api/profile/taste-markdown' && $method === 'GET') {
+            FeedbackController::tasteMarkdown();
+        }
 
         // --- Öffentliche Freigabe-Links (ohne Anmeldung lesbar) ---
         if (preg_match('#^/api/share/([a-f0-9]{16,64})/manifest$#i', $path, $m) && $method === 'GET') {
@@ -232,15 +282,39 @@ header('Cache-Control: no-store');
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="robots" content="noindex, nofollow, noarchive">
     <meta name="theme-color" content="#F5F1E8">
+    <script>
+        // Design vor dem ersten Zeichnen setzen (kein helles Aufblitzen im Dunkelmodus)
+        (function () {
+            try {
+                var mode = localStorage.getItem('bookly_ui_mode') || 'system';
+                var dark = mode === 'dark';
+                if (mode === 'system') {
+                    var app = window.BooklyAndroid;
+                    dark = app && app.isSystemDark ? app.isSystemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
+                }
+                document.documentElement.setAttribute('data-ui-mode', mode);
+                document.documentElement.setAttribute('data-ui-theme', dark ? 'dark' : 'light');
+                if (dark) document.querySelector('meta[name="theme-color"]').setAttribute('content', '#171614');
+            } catch (e) {}
+        })();
+    </script>
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title><?= htmlspecialchars($siteName, ENT_QUOTES, 'UTF-8') ?></title>
     <link rel="manifest" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/manifest.php">
-    <link rel="icon" type="image/svg+xml" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/icons/bookly-icon.svg">
-    <link rel="apple-touch-icon" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/icons/bookly-icon.svg">
-    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/tokens.css">
-    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/app.css">
-    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/reader.css">
+    <link rel="icon" type="image/svg+xml" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/icons/bookly-icon-small.svg">
+    <link rel="apple-touch-icon" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/icons/icon-180.png">
+    <?php
+        $vTokens = @filemtime(__DIR__ . '/assets/css/tokens.css') ?: 1;
+        $vAppCss = @filemtime(__DIR__ . '/assets/css/app.css') ?: 1;
+        $vReaderCss = @filemtime(__DIR__ . '/assets/css/reader.css') ?: 1;
+        $vImmersionCss = @filemtime(__DIR__ . '/assets/css/immersion.css') ?: 1;
+        $vAppJs = @filemtime(__DIR__ . '/assets/js/app.js') ?: 1;
+    ?>
+    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/tokens.css?v=<?= $vTokens ?>">
+    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/app.css?v=<?= $vAppCss ?>">
+    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/reader.css?v=<?= $vReaderCss ?>">
+    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/immersion.css?v=<?= $vImmersionCss ?>">
     <script>
         window.__BOOKLY__ = {
             basePath: <?= json_encode($base, JSON_UNESCAPED_SLASHES) ?>,
@@ -252,13 +326,13 @@ header('Cache-Control: no-store');
 <body>
     <div id="app" class="app-root">
         <div class="boot-screen">
-            <div class="boot-mark">B</div>
+            <img class="boot-mark" src="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/icons/bookly-icon.svg" alt="">
             <p>Lesezimmer wird geöffnet…</p>
         </div>
     </div>
     <div id="toast-root" class="toast-root" aria-live="polite"></div>
     <div id="modal-root"></div>
 
-    <script type="module" src="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/js/app.js"></script>
+    <script type="module" src="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/js/app.js?v=<?= $vAppJs ?>"></script>
 </body>
 </html>

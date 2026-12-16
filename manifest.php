@@ -26,11 +26,9 @@ echo json_encode([
     'theme_color' => '#F5F1E8',
     'lang' => 'de',
     'icons' => [
-        [
-            'src' => $base . '/assets/icons/bookly-icon.svg',
-            'sizes' => 'any',
-            'type' => 'image/svg+xml',
-            'purpose' => 'any maskable',
-        ],
+        ['src' => $base . '/assets/icons/bookly-icon.svg', 'sizes' => 'any', 'type' => 'image/svg+xml', 'purpose' => 'any'],
+        ['src' => $base . '/assets/icons/icon-192.png', 'sizes' => '192x192', 'type' => 'image/png', 'purpose' => 'any'],
+        ['src' => $base . '/assets/icons/icon-512.png', 'sizes' => '512x512', 'type' => 'image/png', 'purpose' => 'any'],
+        ['src' => $base . '/assets/icons/icon-maskable-512.png', 'sizes' => '512x512', 'type' => 'image/png', 'purpose' => 'maskable'],
     ],
 ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);

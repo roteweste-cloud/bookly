@@ -5,9 +5,10 @@
         <item name="android:windowBackground">@color/bookly_paper</item>
     </style>
 
-    <style name="Theme.Bookly.Splash" parent="Theme.SplashScreen">
+    <style name="Theme.Bookly.Splash" parent="Theme.SplashScreen.IconBackground">
         <item name="windowSplashScreenBackground">@color/bookly_paper</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="windowSplashScreenIconBackgroundColor">@color/bookly_accent</item>
         <item name="postSplashScreenTheme">@style/Theme.Bookly</item>
     </style>
 </resources>

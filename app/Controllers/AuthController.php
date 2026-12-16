@@ -266,12 +266,34 @@ final class AuthController
             'reader_theme', 'ui_theme', 'font_family', 'font_size', 'line_height',
             'margin_size', 'text_align', 'first_line_indent', 'paper_grain',
             'reading_mode', 'spread_mode', 'ink_color', 'page_turn_anim',
+            'auto_zen', 'drop_caps', 'cover_aura', 'focus_mode',
+            'letter_spacing', 'font_weight', 'measure_ch',
+            'dimmer_level', 'warmth_level', 'haptic_turn', 'turn_sound',
+            'volume_keys_turn', 'ambient_sound', 'ambient_volume',
+            'footer_metric', 'personal_wpm', 'daily_goal_min',
+            'auto_open_last', 'book_edge_indicator', 'reading_presets',
+            'show_shared_highlights', 'spark_mode', 'paper_grain_level',
+            'ui_mode', 'reader_theme_day', 'reader_theme_night',
+            'ink_color_day', 'ink_color_night', 'auto_brightness',
+        ];
+        // Feste Wertelisten; das Nacht-Profil kennt nur dunkle Designs
+        $inks = ['ink', 'sepia', 'graphite', 'midnight', 'forest'];
+        $enums = [
+            'ui_mode' => ['system', 'light', 'dark'],
+            'reader_theme_day' => ['paper', 'warm', 'night', 'oled'],
+            'reader_theme_night' => ['night', 'oled'],
+            'ink_color_day' => $inks,
+            'ink_color_night' => $inks,
         ];
         $merged = $user['preferences'];
         foreach ($allowedKeys as $k) {
-            if (array_key_exists($k, $prefs)) {
-                $merged[$k] = $prefs[$k];
+            if (!array_key_exists($k, $prefs)) {
+                continue;
             }
+            if (isset($enums[$k]) && !in_array($prefs[$k], $enums[$k], true)) {
+                continue;
+            }
+            $merged[$k] = $k === 'auto_brightness' ? (bool)$prefs[$k] : $prefs[$k];
         }
 
         Database::pdo()->prepare('UPDATE users SET preferences_json = ? WHERE id = ?')

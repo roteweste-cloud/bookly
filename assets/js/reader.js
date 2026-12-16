@@ -1,10 +1,18 @@
 import { api, apiUrl, esc, state, toast } from './api.js';
 import { navigate } from './app.js';
-import { applyHighlightsToDom, collectTextNodes, getRectForCharOffset, resolveSearchMatchInDom, selectionToAnchor, unwrapMarks, wrapTextRange } from './highlights.js';
+import { anchorFromCharRange, applyHighlightsToDom, charOffsetFromPoint, collectTextNodes, expandOffsetToWord, findFirstVisibleCharOffset, getClientRectsForCharRange, getRectForCharOffset, resolveSearchMatchInDom, selectionToAnchor, unwrapMarks, wrapTextRange } from './highlights.js';
+import { extractCoverAura, migrateReaderPrefs, READING_PRESETS, resolveReaderProfile, resolveReaderSlot, themeBarMeta, themeForSlot } from './typography.js';
+import { getEffectiveUiTheme, getUiMode, setUiMode, UI_BAR_COLORS, UI_MODE_META, UI_MODES } from './theme.js';
+import { AMBIENT_PRESETS, getAmbientState, playPageTurnSound, setAmbientVolume, setScreenKeepAwake, startAmbient, stopAmbient, triggerHaptic } from './ambient.js';
+import { cacheBookForOffline, enqueueOfflineSync, fetchChapterCached, fetchManifestCached, prefetchAdjacentChapters } from './offline.js';
+import { createSessionTracker, maybeShowContextBridge, openAusklangOverlay, openLookupPopover, wireFootnotesAndLightbox } from './reader-extras.js';
+import { openFeedbackModal } from './feedback.js';
 
 const DEFAULT_PREFS = {
-    reader_theme: 'paper',      // paper | warm | night
-    ink_color: 'ink',           // ink | sepia | graphite | midnight | forest
+    reader_theme_day: 'paper',  // paper | warm | night | oled
+    reader_theme_night: 'night', // night | oled
+    ink_color_day: 'ink',       // ink | sepia | graphite | midnight | forest
+    ink_color_night: 'ink',
     font_family: 'literata',    // literata | garamond | sourceserif | inter
     font_size: 19,              // 15..28
     line_height: 1.68,          // 1.45..2.0
@@ -12,9 +20,27 @@ const DEFAULT_PREFS = {
     text_align: 'justify',      // justify | left
     first_line_indent: true,
     paper_grain: true,
+    paper_grain_level: 'subtle', // off | subtle | strong
+    show_shared_highlights: true,
     reading_mode: 'paged',      // paged | scroll
     spread_mode: 'auto',        // auto | single
     page_turn_anim: 'flip',     // flip | fade | none
+    auto_zen: true,
+    drop_caps: true,
+    cover_aura: true,
+    book_edge_indicator: true,
+    focus_mode: 'off',          // off | paragraph | line
+    letter_spacing: 0,          // -0.01..0.06
+    font_weight: 400,           // 400 | 500
+    measure_ch: 64,             // 52..74
+    dimmer_level: 0,            // 0..0.65
+    haptic_turn: true,
+    turn_sound: false,
+    volume_keys_turn: true,
+    ambient_sound: 'off',
+    ambient_volume: 0.35,
+    footer_metric: 'chapter_time', // chapter_time | chapter_pages | book_pct
+    personal_wpm: 230,
 };
 
 const INK_OPTIONS = [
@@ -41,22 +67,23 @@ export function destroyReader() {
     }
 }
 
-export async function renderReader(container, bookId, { shareToken = null } = {}) {
+export async function renderReader(container, bookId, { shareToken = null, startAtMax = false, startChapter = null, startOffset = null } = {}) {
     destroyReader();
 
     const isShared = Boolean(shareToken);
     const apiPrefix = isShared ? `/api/share/${encodeURIComponent(shareToken)}` : `/api/books/${bookId}`;
 
-    container.innerHTML = `<div class="boot-screen"><div class="boot-mark">B</div><p>Buch wird aufgeschlagen…</p></div>`;
+    container.innerHTML = `<div class="boot-screen"><img class="boot-mark" src="${apiUrl('/assets/icons/bookly-icon.svg')}" alt=""><p>Buch wird aufgeschlagen…</p></div>`;
 
-    let manifestRes, hlRes = { highlights: [] };
+    let manifestRes, hlRes = { highlights: [] }, bmRes = { bookmarks: [] };
     try {
         if (isShared) {
-            manifestRes = await api(`${apiPrefix}/manifest`);
+            manifestRes = await fetchManifestCached(apiPrefix, null);
         } else {
-            [manifestRes, hlRes] = await Promise.all([
-                api(`${apiPrefix}/manifest`),
-                api(`${apiPrefix}/highlights`),
+            [manifestRes, hlRes, bmRes] = await Promise.all([
+                fetchManifestCached(apiPrefix, bookId),
+                api(`${apiPrefix}/highlights`).catch(() => ({ highlights: [] })),
+                api(`${apiPrefix}/bookmarks`).catch(() => ({ bookmarks: [] })),
             ]);
         }
     } catch (err) {
@@ -65,7 +92,7 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                 <div class="auth-shell">
                     <div class="auth-card">
                         <div class="auth-brand">
-                            <span class="brand-badge">B</span>
+                            <span class="brand-emblem brand-emblem-lg"><img src="${apiUrl('/assets/icons/bookly-icon.svg')}" alt="Bookly"></span>
                             <h1 class="auth-brand-title">Buch nicht verfügbar</h1>
                         </div>
                         <p class="auth-subtitle">${esc(err.message || 'Dieser Freigabe-Link ist ungültig oder wurde deaktiviert.')}</p>
@@ -83,12 +110,13 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     const book = manifestRes.book;
     const manifest = manifestRes.manifest || { chapters: [], total_chars: 0 };
     let highlights = hlRes.highlights || [];
+    let bookmarks = bmRes.bookmarks || [];
 
     let savedGuestPrefs = {};
     if (!state.user) {
         try { savedGuestPrefs = JSON.parse(localStorage.getItem('bookly_guest_prefs') || '{}') || {}; } catch { /* ignore */ }
     }
-    const prefs = { ...DEFAULT_PREFS, ...(state.user?.preferences || savedGuestPrefs) };
+    const prefs = { ...DEFAULT_PREFS, ...migrateReaderPrefs(state.user?.preferences || savedGuestPrefs) };
 
     const shareProgressKey = isShared ? `bookly_share_progress_${shareToken}` : null;
     if (isShared) {
@@ -110,7 +138,36 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     }
 
     const chapters = manifest.chapters || [];
-    let currentChapter = Math.min(Math.max(0, book.state.chapter_index || 0), Math.max(0, chapters.length - 1));
+    const localProgressKey = (!isShared && state.user) ? `bookly_progress_u${state.user.id}_b${bookId}` : null;
+    if (localProgressKey) {
+        try {
+            const cached = JSON.parse(localStorage.getItem(localProgressKey) || 'null');
+            if (cached && typeof cached === 'object') {
+                const serverTs = book.state.last_read_at ? Date.parse(String(book.state.last_read_at).replace(' ', 'T')) : 0;
+                if (cached.ts && cached.ts > (Number.isNaN(serverTs) ? 0 : serverTs) + 1500) {
+                    book.state.chapter_index = cached.chapter_index ?? book.state.chapter_index;
+                    book.state.char_offset = cached.char_offset ?? book.state.char_offset;
+                    book.state.progress = cached.progress ?? book.state.progress;
+                }
+                if ((cached.max_progress || 0) > (book.state.max_progress || 0)) {
+                    book.state.max_chapter_index = cached.max_chapter_index ?? book.state.max_chapter_index;
+                    book.state.max_char_offset = cached.max_char_offset ?? book.state.max_char_offset;
+                    book.state.max_progress = cached.max_progress;
+                }
+            }
+        } catch { /* ignore */ }
+    }
+
+    const maxState = {
+        chapter_index: Math.min(Math.max(0, book.state.max_chapter_index ?? book.state.chapter_index ?? 0), Math.max(0, chapters.length - 1)),
+        char_offset: Math.max(0, book.state.max_char_offset ?? book.state.char_offset ?? 0),
+        progress: Math.max(book.state.max_progress || 0, book.state.progress || 0),
+    };
+
+    let currentChapter = Math.min(
+        Math.max(0, startChapter !== null ? startChapter : (startAtMax ? maxState.chapter_index : (book.state.chapter_index || 0))),
+        Math.max(0, chapters.length - 1)
+    );
     let currentPage = 0;
     let totalPages = 1;
     let pageStepPx = 0;
@@ -119,27 +176,71 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     let zenPillTimer = null;
     let flipCancel = null;
     let drawerOpen = false;
-    let drawerTab = 'toc'; // toc | highlights | search
+    let drawerTab = 'toc'; // toc | bookmarks | highlights | search
+    let drawerHlScope = 'own'; // own | shared
     let settingsOpen = false;
-    let pendingTargetOffset = book.state.char_offset || 0;
+    let ambientOpen = false;
+    let pendingTargetOffset = startOffset !== null ? Math.max(0, startOffset) : (startAtMax ? maxState.char_offset : (book.state.char_offset || 0));
     let saveTimer = null;
+    let chapterReady = false;
+    let isDestroyed = false;
+    let activeHlPopover = null; // { anchor, existingHl }
+    let selectionTimer = null;
+    let didSwipeRecently = false;
+    let autoZenTurnCount = 0;
+    let initialLoadDone = false;
+    let thumbAnchor = null; // { chapter_index, char_offset, label }
+    let sleepTimerId = null;
+    let sleepEndMs = 0;
+    let sleepAtChapterEnd = false;
+    let sleepTickId = null;
+    let wakeInactivityTimer = null;
+
+    const sessionTracker = createSessionTracker({
+        bookId,
+        isShared,
+        initialWpm: prefs.personal_wpm || 230,
+        onWpmUpdate: (wpm) => { prefs.personal_wpm = wpm; },
+    });
+
+    const resolvePaperGrainLevel = () => {
+        if (prefs.paper_grain_level === 'off' || prefs.paper_grain_level === 'subtle' || prefs.paper_grain_level === 'strong') {
+            return prefs.paper_grain_level;
+        }
+        return prefs.paper_grain === false ? 'off' : 'subtle';
+    };
+
+    const getVisibleHighlights = () => highlights.filter(h => (
+        prefs.show_shared_highlights !== false || h.is_own !== false
+    ));
+
+    function applyVisibleHighlights() {
+        const chMarks = getVisibleHighlights().filter(h => Number(h.chapter_index) === Number(currentChapter));
+        applyHighlightsToDom(contentEl, chMarks);
+    }
+
+    const initialProfile = resolveReaderProfile(prefs);
+    const initialGrainLevel = resolvePaperGrainLevel();
 
     container.innerHTML = `
-        <div class="reader-shell" id="reader-shell" data-reader-theme="${esc(prefs.reader_theme)}" data-reader-ink="${esc(prefs.ink_color || 'ink')}" data-paper-grain="${prefs.paper_grain ? '1' : '0'}">
+        <div class="reader-shell" id="reader-shell" data-reader-theme="${esc(initialProfile.theme)}" data-reader-ink="${esc(initialProfile.ink)}" data-paper-grain="${initialGrainLevel === 'off' ? '0' : initialGrainLevel}" data-book-edge="${prefs.book_edge_indicator !== false ? '1' : '0'}">
             <div class="reader-paper-grain"></div>
+            <div class="reader-dimmer-overlay" id="r-dimmer-overlay"></div>
+            <div class="reader-dimmer-hud" id="r-dimmer-hud"></div>
             <div class="reader-zen-top-sensor" id="r-zen-sensor" aria-hidden="true"></div>
             <button class="reader-zen-pill" id="r-zen-exit-pill" type="button" title="Vollbild verlassen (Esc)">✕ Vollbild verlassen</button>
 
             <header class="reader-chrome-top" id="r-chrome-top">
                 <div class="reader-chrome-actions">
                     <button class="reader-icon-btn" id="r-back" title="${state.user ? 'Zurück zur Bibliothek' : 'Zur Anmeldung'}">${state.user ? '← Bibliothek' : 'Anmelden'}</button>
-                    <button class="reader-icon-btn" id="r-drawer-btn" title="${isShared ? 'Inhalt & Suche' : 'Inhalt, Markierungen & Suche'}">☰ Inhalt</button>
+                    <button class="reader-icon-btn" id="r-drawer-btn" title="${isShared ? 'Inhalt & Suche' : 'Inhalt, Lesezeichen, Markierungen & Suche'}">☰ Inhalt</button>
                 </div>
                 <div class="reader-title-bar">
                     <span class="reader-book-title">${esc(book.title)}</span>
                     <span class="reader-chapter-name" id="r-chapter-label"></span>
                 </div>
                 <div class="reader-chrome-actions">
+                    <button class="reader-icon-btn" id="r-ambient-btn" title="Klangwelten & Einschlaftimer">☁</button>
                     <button class="reader-icon-btn" id="r-search-btn" title="Im Buch suchen">⌕</button>
                     <button class="reader-icon-btn" id="r-settings-btn" title="Typografie & Ansicht">Aa</button>
                     <button class="reader-icon-btn" id="r-zen-btn" title="Zen- / Vollbildmodus (Z)">⛶</button>
@@ -147,30 +248,54 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             </header>
 
             <div class="reader-stage" id="r-stage">
+                <div class="book-edge-stack book-edge-left" id="r-edge-left" aria-hidden="true"></div>
+                <div class="book-edge-stack book-edge-right" id="r-edge-right" aria-hidden="true"></div>
+                <div class="reader-focus-line-band" id="r-focus-line" aria-hidden="true"></div>
+                ${!isShared ? `<button class="silk-bookmark-btn" id="r-silk-bookmark" type="button" title="Seiden-Lesezeichen setzen"><span class="silk-bookmark-ribbon"></span></button>` : ''}
                 <div class="reader-gutter"></div>
                 <div class="reader-tap-zone reader-tap-prev" id="r-prev" title="Vorherige Seite">‹</div>
                 <div class="reader-viewport" id="r-viewport">
-                    <div class="reader-columns" id="r-columns">
-                        <article class="book-content" id="r-content" lang="${esc(book.language || 'de')}"></article>
-                        <div class="scroll-chapter-nav" id="r-scroll-nav" style="display:none">
-                            <button class="btn btn-sm" id="r-scroll-prev">← Vorheriges Kapitel</button>
-                            <button class="btn btn-primary btn-sm" id="r-scroll-next">Nächstes Kapitel →</button>
+                    <div class="reader-columns-clip" id="r-columns-clip">
+                        <div class="reader-columns" id="r-columns">
+                            <article class="book-content" id="r-content" lang="${esc(book.language || 'de')}"></article>
+                            <div class="scroll-chapter-nav" id="r-scroll-nav" style="display:none">
+                                <button class="btn btn-sm" id="r-scroll-prev">← Vorheriges Kapitel</button>
+                                <button class="btn btn-primary btn-sm" id="r-scroll-next">Nächstes Kapitel →</button>
+                            </div>
                         </div>
                     </div>
                 </div>
+                <div class="reader-sel-overlay" id="r-sel-overlay"></div>
                 <div class="reader-flip-layer" id="r-flip-layer" aria-hidden="true"></div>
                 <div class="reader-tap-zone reader-tap-next" id="r-next" title="Nächste Seite">›</div>
             </div>
 
+            <div class="chapter-comb-zen" id="r-comb-zen" aria-hidden="true">
+                <div class="chapter-comb-fill" id="r-comb-zen-fill" style="width:0%"></div>
+            </div>
+
             <footer class="reader-chrome-bottom" id="r-chrome-bottom">
-                <span id="r-page-info">Seite 1 / 1</span>
-                <span id="r-book-pct">0 %</span>
+                <span id="r-page-info" style="cursor:pointer" title="Tippen zum Wechseln (Kapitel-Restzeit / Seiten / %)">Seite 1 / 1</span>
+                <div class="reader-scrubber-wrap" id="r-scrubber" title="Über den Buchschnitt ziehen">
+                    <div class="reader-scrubber-track" id="r-scrubber-track">
+                        <div class="reader-scrubber-fill" id="r-scrubber-fill" style="width:0%"></div>
+                    </div>
+                </div>
+                <div class="reader-footer-right">
+                    <span id="r-sleep-badge" class="sleep-badge" hidden></span>
+                    <button class="reader-furthest-pill" id="r-jump-furthest" type="button" hidden title="Zum weitesten gelesenen Stand springen"></button>
+                    <span id="r-book-pct">0 %</span>
+                </div>
             </footer>
 
             <div id="r-settings-slot"></div>
+            <div id="r-ambient-slot"></div>
             <div id="r-drawer-slot"></div>
             <div id="r-hl-pop-slot"></div>
             <div id="r-hl-tip-slot"></div>
+            <div id="r-extras-slot"></div>
+            <div id="r-thumb-slot"></div>
+            <div id="r-scrubber-preview-slot"></div>
         </div>
     `;
 
@@ -181,32 +306,58 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     const scrollNavEl = document.getElementById('r-scroll-nav');
     const flipLayer = document.getElementById('r-flip-layer');
 
-    function syncAndroidReaderTheme(theme) {
-        const map = {
-            paper: ['#F5F1E8', false],
-            warm: ['#EFE6D5', false],
-            night: ['#171614', true],
-        };
-        const [color, isDark] = map[theme] || map.paper;
+    function syncAndroidReaderTheme(effectiveTheme) {
+        const [color, isDark] = themeBarMeta(effectiveTheme);
         try { window.BooklyAndroid?.setSystemBars?.(color, isDark); } catch { /* silent */ }
     }
 
+    function applyDimmer() {
+        const overlay = document.getElementById('r-dimmer-overlay');
+        if (!overlay) return;
+        const lvl = Math.max(0, Math.min(0.65, Number(prefs.dimmer_level) || 0));
+        overlay.style.background = lvl > 0.01 ? `rgba(14, 10, 6, ${lvl.toFixed(3)})` : 'rgba(14, 10, 6, 0)';
+    }
+
+    function applyCoverAura(isDark) {
+        if (prefs.cover_aura === false) {
+            shell.style.removeProperty('--r-aura');
+            return;
+        }
+        extractCoverAura(book.cover_url, isDark).then((color) => {
+            if (!isDestroyed && color && prefs.cover_aura !== false) {
+                shell.style.setProperty('--r-aura', color);
+            }
+        });
+    }
+
     function applyTypography() {
-        shell.setAttribute('data-reader-theme', prefs.reader_theme);
-        syncAndroidReaderTheme(prefs.reader_theme);
-        shell.setAttribute('data-reader-ink', prefs.ink_color || 'ink');
-        shell.setAttribute('data-paper-grain', prefs.paper_grain ? '1' : '0');
+        const { theme: effectiveTheme, ink } = resolveReaderProfile(prefs);
+        const isDark = effectiveTheme === 'night' || effectiveTheme === 'oled';
+        shell.setAttribute('data-reader-theme', effectiveTheme);
+        syncAndroidReaderTheme(effectiveTheme);
+        applyCoverAura(isDark);
+        shell.setAttribute('data-reader-ink', ink);
+        const grainLvl = resolvePaperGrainLevel();
+        shell.setAttribute('data-paper-grain', grainLvl === 'off' ? '0' : grainLvl);
+        shell.setAttribute('data-book-edge', prefs.book_edge_indicator !== false ? '1' : '0');
         shell.classList.toggle('mode-scroll', prefs.reading_mode === 'scroll');
+        shell.classList.toggle('focus-mode-line', prefs.focus_mode === 'line');
+        contentEl.classList.toggle('has-dropcaps', prefs.drop_caps !== false);
+        contentEl.classList.toggle('focus-mode-paragraph', prefs.focus_mode === 'paragraph');
 
         const marginMap = { narrow: '28px', balanced: '56px', wide: '96px' };
         shell.style.setProperty('--r-font', FONT_MAP[prefs.font_family] || FONT_MAP.literata);
         shell.style.setProperty('--r-size', `${prefs.font_size}px`);
         shell.style.setProperty('--r-lh', String(prefs.line_height));
+        shell.style.setProperty('--r-ls', `${prefs.letter_spacing || 0}em`);
+        shell.style.setProperty('--r-fw', String(prefs.font_weight || 400));
+        shell.style.setProperty('--r-measure-ch', `${prefs.measure_ch || 64}ch`);
         shell.style.setProperty('--r-margin-x', window.innerWidth < 720 ? '20px' : (marginMap[prefs.margin_size] || '56px'));
         shell.style.setProperty('--r-align', prefs.text_align === 'left' ? 'left' : 'justify');
         shell.style.setProperty('--r-indent', prefs.first_line_indent ? '1.4em' : '0');
         shell.style.setProperty('--r-p-gap', prefs.first_line_indent ? '0.18em' : '0.85em');
 
+        applyDimmer();
         scrollNavEl.style.display = prefs.reading_mode === 'scroll' ? 'flex' : 'none';
         layoutPagination();
     }
@@ -214,12 +365,22 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     function layoutPagination(keepOffset = null) {
         if (prefs.reading_mode === 'scroll') {
             shell.classList.remove('is-spread');
+            columnsEl.style.width = '';
+            columnsEl.style.height = '';
+            columnsEl.style.columnCount = '';
             columnsEl.style.columnWidth = '';
             columnsEl.style.columnGap = '';
             columnsEl.style.transform = '';
             updateFooterInfo();
             return;
         }
+
+        const stageRect = document.getElementById('r-stage')?.getBoundingClientRect();
+        const availableW = stageRect ? stageRect.width : window.innerWidth;
+        const isSpread = (prefs.spread_mode !== 'single') && (availableW >= 1080);
+
+        // Klasse vor der Viewport-Messung setzen, da :not(.is-spread) die max-width des Viewports begrenzt
+        shell.classList.toggle('is-spread', isSpread);
 
         const vpRect = viewport.getBoundingClientRect();
         const style = getComputedStyle(viewport);
@@ -228,15 +389,14 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         const padT = parseFloat(style.paddingTop) || 0;
         const padB = parseFloat(style.paddingBottom) || 0;
 
-        const innerW = Math.max(240, vpRect.width - padL - padR);
-        const innerH = Math.max(200, vpRect.height - padT - padB);
-        const isSpread = (prefs.spread_mode !== 'single') && (vpRect.width >= 1080);
-
-        shell.classList.toggle('is-spread', isSpread);
+        const innerW = Math.max(240, Math.floor(vpRect.width - padL - padR));
+        const innerH = Math.max(200, Math.floor(vpRect.height - padT - padB));
         const gap = isSpread ? 72 : 48;
-        const colW = isSpread ? Math.floor((innerW - gap) / 2) : innerW;
+        const colW = isSpread ? (innerW - gap) / 2 : innerW;
 
+        columnsEl.style.width = `${innerW}px`;
         columnsEl.style.height = `${innerH}px`;
+        columnsEl.style.columnCount = isSpread ? '2' : '1';
         columnsEl.style.columnWidth = `${colW}px`;
         columnsEl.style.columnGap = `${gap}px`;
         columnsEl.style.columnFill = 'auto';
@@ -244,7 +404,7 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         // Gesamtbreite der erzeugten Spalten messen
         columnsEl.style.transform = 'translateX(0px)';
         const scrollW = columnsEl.scrollWidth;
-        pageStepPx = isSpread ? (colW * 2 + gap * 2) : (colW + gap);
+        pageStepPx = innerW + gap;
         totalPages = Math.max(1, Math.ceil((scrollW + gap - 4) / pageStepPx));
 
         if (keepOffset !== null && keepOffset > 0) {
@@ -269,12 +429,16 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         if (rect && pageStepPx > 0) {
             const vpLeft = viewport.getBoundingClientRect().left + (parseFloat(getComputedStyle(viewport).paddingLeft) || 0);
             const relX = rect.left - vpLeft;
-            currentPage = Math.max(0, Math.min(totalPages - 1, Math.floor(relX / pageStepPx)));
+            currentPage = Math.max(0, Math.min(totalPages - 1, Math.floor((relX + 4) / pageStepPx)));
             columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
         }
     }
 
     function estimateCurrentCharOffset() {
+        const vpRect = viewport.getBoundingClientRect();
+        const exact = findFirstVisibleCharOffset(contentEl, vpRect, prefs.reading_mode);
+        if (exact !== null) return exact;
+
         const ch = chapters[currentChapter];
         const chChars = ch ? (ch.char_count || 0) : 0;
         if (prefs.reading_mode === 'scroll') {
@@ -299,53 +463,297 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         return Math.max(0, Math.min(1, (before + chChars * fracInCh) / total));
     }
 
+    function isFurthestAhead(curProgress = computeBookProgress()) {
+        if (maxState.chapter_index > currentChapter) return true;
+        if (maxState.chapter_index === currentChapter && maxState.progress - curProgress >= 0.015) return true;
+        return false;
+    }
+
     function updateFooterInfo() {
+        if (isDestroyed) return;
+        const chLabel = document.getElementById('r-chapter-label');
+        const pctEl = document.getElementById('r-book-pct');
+        const pageEl = document.getElementById('r-page-info');
+        if (!chLabel || !pctEl || !pageEl) return;
+
         const ch = chapters[currentChapter];
-        document.getElementById('r-chapter-label').textContent = ch ? ch.title : '';
-        const pct = Math.round(computeBookProgress() * 100);
-        document.getElementById('r-book-pct').textContent = `${pct} %`;
-        document.getElementById('r-page-info').textContent = prefs.reading_mode === 'scroll'
-            ? `Kapitel ${currentChapter + 1} von ${chapters.length}`
-            : `Seite ${currentPage + 1} / ${totalPages} · Kap. ${currentChapter + 1}/${chapters.length}`;
+        const curProgress = computeBookProgress();
+        if (chapterReady) {
+            const curOff = estimateCurrentCharOffset();
+            if (
+                currentChapter > maxState.chapter_index
+                || (currentChapter === maxState.chapter_index && curOff > maxState.char_offset)
+                || curProgress > maxState.progress + 0.0005
+            ) {
+                maxState.chapter_index = currentChapter;
+                maxState.char_offset = curOff;
+                maxState.progress = Math.max(maxState.progress, curProgress);
+            }
+        }
+        chLabel.textContent = ch ? ch.title : '';
+        const pct = Math.round(curProgress * 100);
+        const maxPct = Math.round(maxState.progress * 100);
+        pctEl.textContent = `${pct} %`;
+
+        // Persönliche Kapitel-Restzeit / Seiten / Prozent (#3)
+        const chChars = ch?.char_count || 0;
+        const fracInCh = prefs.reading_mode === 'scroll'
+            ? Math.max(0, Math.min(1, viewport.scrollTop / Math.max(1, viewport.scrollHeight - viewport.clientHeight)))
+            : (totalPages <= 1 ? 1 : (currentPage + 1) / totalPages);
+        const remWordsInCh = Math.max(0, Math.round((chChars * (1 - fracInCh)) / 5.5));
+        const wpm = sessionTracker.getWpm() || 230;
+        const remMinInCh = Math.max(1, Math.round(remWordsInCh / wpm));
+        const remPagesInCh = Math.max(0, totalPages - (currentPage + 1));
+
+        if (prefs.reading_mode === 'scroll') {
+            pageEl.textContent = `Kap. ${currentChapter + 1}/${chapters.length} · noch ~${remMinInCh} Min.`;
+        } else if (prefs.footer_metric === 'chapter_time') {
+            pageEl.textContent = remPagesInCh === 0
+                ? `Kapitelende · S. ${currentPage + 1}/${totalPages}`
+                : `Noch ~${remMinInCh} Min. im Kapitel · S. ${currentPage + 1}/${totalPages}`;
+        } else if (prefs.footer_metric === 'chapter_pages') {
+            pageEl.textContent = remPagesInCh === 0
+                ? `Letzte Seite im Kapitel`
+                : `Noch ${remPagesInCh} ${remPagesInCh === 1 ? 'Seite' : 'Seiten'} im Kapitel`;
+        } else {
+            pageEl.textContent = `Seite ${currentPage + 1} / ${totalPages} · Kap. ${currentChapter + 1}/${chapters.length}`;
+        }
+
+        // Physischer Buchschnitt / Seitenstapel (#6) & Kapitel-Kamm (#9)
+        const edgeL = document.getElementById('r-edge-left');
+        const edgeR = document.getElementById('r-edge-right');
+        if (edgeL && edgeR) {
+            const maxEdgePx = window.innerWidth < 720 ? 7 : 12;
+            edgeL.style.width = `${Math.round(curProgress * maxEdgePx)}px`;
+            edgeR.style.width = `${Math.round((1 - curProgress) * maxEdgePx)}px`;
+            edgeL.classList.toggle('has-width', Math.round(curProgress * maxEdgePx) > 0);
+            edgeR.classList.toggle('has-width', Math.round((1 - curProgress) * maxEdgePx) > 0);
+        }
+        const combFill = document.getElementById('r-comb-zen-fill');
+        if (combFill) combFill.style.width = `${(curProgress * 100).toFixed(2)}%`;
+        const scrubFill = document.getElementById('r-scrubber-fill');
+        if (scrubFill) scrubFill.style.width = `${(curProgress * 100).toFixed(2)}%`;
+
+        // Seiden-Lesezeichen Status für aktuelle Stelle (#8)
+        const silkBtn = document.getElementById('r-silk-bookmark');
+        if (silkBtn && chapterReady) {
+            const curOff = estimateCurrentCharOffset();
+            const hasHere = bookmarks.some(b => b.chapter_index === currentChapter && Math.abs(b.char_offset - curOff) < 350);
+            silkBtn.classList.toggle('is-active', hasHere);
+        }
+
+        const jumpBtn = document.getElementById('r-jump-furthest');
+        if (jumpBtn) {
+            if (isFurthestAhead(curProgress)) {
+                jumpBtn.hidden = false;
+                jumpBtn.textContent = `» Max ${maxPct} %`;
+            } else {
+                jumpBtn.hidden = true;
+            }
+        }
     }
 
     function scheduleProgressSave() {
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveProgressNow, 900);
+        saveTimer = setTimeout(() => saveProgressNow({ keepalive: false }), 700);
     }
 
-    async function saveProgressNow() {
+    async function saveProgressNow({ keepalive = false, resetMax = false } = {}) {
+        if (!chapterReady) return;
+        clearTimeout(saveTimer);
+        saveTimer = null;
+
+        const charOffset = estimateCurrentCharOffset();
+        const progress = computeBookProgress();
+        if (resetMax) {
+            maxState.chapter_index = currentChapter;
+            maxState.char_offset = charOffset;
+            maxState.progress = progress;
+        } else if (
+            currentChapter > maxState.chapter_index
+            || (currentChapter === maxState.chapter_index && charOffset > maxState.char_offset)
+            || progress > maxState.progress + 0.0005
+        ) {
+            maxState.chapter_index = currentChapter;
+            maxState.char_offset = charOffset;
+            maxState.progress = Math.max(maxState.progress, progress);
+        }
+
         const payload = {
             chapter_index: currentChapter,
-            char_offset: estimateCurrentCharOffset(),
-            progress: computeBookProgress(),
+            char_offset: charOffset,
+            progress,
+            ...(resetMax ? { reset_max: true } : {}),
         };
+
         if (isShared) {
-            try { localStorage.setItem(shareProgressKey, JSON.stringify(payload)); } catch { /* silent */ }
+            try {
+                localStorage.setItem(shareProgressKey, JSON.stringify({
+                    ...payload,
+                    max_chapter_index: maxState.chapter_index,
+                    max_char_offset: maxState.char_offset,
+                    max_progress: maxState.progress,
+                }));
+            } catch { /* silent */ }
             return;
         }
+
+        if (localProgressKey) {
+            try {
+                localStorage.setItem(localProgressKey, JSON.stringify({
+                    ...payload,
+                    max_chapter_index: maxState.chapter_index,
+                    max_char_offset: maxState.char_offset,
+                    max_progress: maxState.progress,
+                    ts: Date.now(),
+                }));
+            } catch { /* silent */ }
+        }
+
+        if (keepalive) {
+            try {
+                fetch(apiUrl(`/api/books/${bookId}/progress`), {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRF-Token': state.csrfToken,
+                    },
+                    body: JSON.stringify(payload),
+                    credentials: 'same-origin',
+                    keepalive: true,
+                }).catch(() => {});
+            } catch { /* silent */ }
+            return;
+        }
+
         try {
-            await api(`/api/books/${bookId}/progress`, { method: 'PUT', body: payload });
-        } catch { /* silent */ }
+            const res = await api(`/api/books/${bookId}/progress`, { method: 'PUT', body: payload });
+            if (res && typeof res.max_progress === 'number') {
+                maxState.chapter_index = res.max_chapter_index ?? maxState.chapter_index;
+                maxState.char_offset = res.max_char_offset ?? maxState.char_offset;
+                maxState.progress = res.max_progress;
+            }
+        } catch {
+            enqueueOfflineSync(`/api/books/${bookId}/progress`, 'PUT', payload).catch(() => {});
+        }
+    }
+
+    function jumpToFurthest() {
+        if (maxState.chapter_index !== currentChapter) {
+            loadChapter(maxState.chapter_index, maxState.char_offset, false);
+        } else {
+            layoutPagination(maxState.char_offset);
+            updateFooterInfo();
+            scheduleProgressSave();
+        }
+    }
+
+    function pushThumbAnchor() {
+        if (!chapterReady) return;
+        const chTitle = chapters[currentChapter]?.title || `Kap. ${currentChapter + 1}`;
+        thumbAnchor = {
+            chapter_index: currentChapter,
+            char_offset: estimateCurrentCharOffset(),
+            label: `${chTitle} · S. ${currentPage + 1}`,
+        };
+        renderThumbReturnPill();
+    }
+
+    function renderThumbReturnPill() {
+        const slot = document.getElementById('r-thumb-slot');
+        if (!slot) return;
+        if (!thumbAnchor) { slot.innerHTML = ''; return; }
+        slot.innerHTML = `
+            <button class="thumb-return-pill" id="r-thumb-return" type="button">
+                <span>← Zurück zu ${esc(thumbAnchor.label)}</span>
+                <span id="r-thumb-dismiss" style="opacity:0.65;padding-left:4px">✕</span>
+            </button>
+        `;
+        slot.querySelector('#r-thumb-dismiss')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            thumbAnchor = null;
+            renderThumbReturnPill();
+        });
+        slot.querySelector('#r-thumb-return')?.addEventListener('click', async () => {
+            const target = thumbAnchor;
+            thumbAnchor = null;
+            renderThumbReturnPill();
+            if (!target) return;
+            if (target.chapter_index !== currentChapter) {
+                await loadChapter(target.chapter_index, target.char_offset, false);
+            } else {
+                layoutPagination(target.char_offset);
+                updateFooterInfo();
+                scheduleProgressSave();
+            }
+        });
+    }
+
+    function renderChapterCombTicks() {
+        const total = Math.max(1, manifest.total_chars || 1);
+        const combZen = document.getElementById('r-comb-zen');
+        const scrubTrack = document.getElementById('r-scrubber-track');
+        if (combZen) {
+            combZen.querySelectorAll('.chapter-comb-tick').forEach(n => n.remove());
+        }
+        if (scrubTrack) {
+            scrubTrack.querySelectorAll('.reader-scrubber-tick, .reader-scrubber-hl').forEach(n => n.remove());
+        }
+        let acc = 0;
+        for (let i = 0; i < chapters.length; i++) {
+            if (i > 0) {
+                const pct = (acc / total) * 100;
+                if (combZen) {
+                    const t = document.createElement('span');
+                    t.className = 'chapter-comb-tick';
+                    t.style.left = `${pct.toFixed(2)}%`;
+                    combZen.appendChild(t);
+                }
+                if (scrubTrack) {
+                    const t2 = document.createElement('span');
+                    t2.className = 'reader-scrubber-tick';
+                    t2.style.left = `${pct.toFixed(2)}%`;
+                    scrubTrack.appendChild(t2);
+                }
+            }
+            acc += chapters[i]?.char_count || 0;
+        }
+        const visibleHls = getVisibleHighlights();
+        if (scrubTrack && visibleHls.length > 0) {
+            for (const hl of visibleHls) {
+                let before = 0;
+                for (let j = 0; j < hl.chapter_index; j++) before += chapters[j]?.char_count || 0;
+                const pct = Math.min(99, Math.max(1, ((before + (hl.start_offset || 0)) / total) * 100));
+                const dot = document.createElement('span');
+                dot.className = hl.is_own === false ? 'reader-scrubber-hl is-shared' : 'reader-scrubber-hl';
+                dot.style.left = `${pct.toFixed(2)}%`;
+                scrubTrack.appendChild(dot);
+            }
+        }
     }
 
     async function loadChapter(idx, targetOffset = 0, goToEnd = false) {
         if (idx < 0 || idx >= chapters.length) return;
         currentChapter = idx;
+        hideNoteTooltip();
         closeHighlightPopover();
 
         try {
-            const res = await api(`${apiPrefix}/chapters/${idx}`);
+            const res = await fetchChapterCached(apiPrefix, isShared ? null : bookId, idx);
             contentEl.innerHTML = res.html;
         } catch (err) {
             toast(err.message);
             return;
         }
 
-        // Interne EPUB-Kapitel-Links verdrahten
+        // Unsichtbares Prefetching für nächstes & vorheriges Kapitel (#14)
+        prefetchAdjacentChapters(apiPrefix, isShared ? null : bookId, idx, chapters.length);
+
+        // Interne EPUB-Kapitel-Links verdrahten (inkl. Daumen-Anker)
         contentEl.querySelectorAll('a[data-chapter-href]').forEach(a => {
             a.addEventListener('click', (e) => {
                 e.preventDefault();
+                pushThumbAnchor();
                 const ref = a.getAttribute('data-chapter-href') || '';
                 const [chIdxStr] = ref.split('#');
                 const targetIdx = parseInt(chIdxStr, 10);
@@ -353,11 +761,19 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             });
         });
 
-        // Markierungen dieses Kapitels anwenden
-        applyHighlightsToDom(contentEl, highlights.filter(h => h.chapter_index === currentChapter));
+        // Inline-Fußnoten & Bild-Lightbox verdrahten (#21)
+        wireFootnotesAndLightbox(contentEl, document.getElementById('r-extras-slot'));
+
+        // Fokus-Linse initialisieren (#13)
+        const firstP = contentEl.querySelector('p');
+        if (firstP) firstP.classList.add('is-focused-p');
+
+        // Markierungen dieses Kapitels anwenden (eigene + optional geteilte)
+        applyVisibleHighlights();
 
         currentPage = 0;
         viewport.scrollTop = 0;
+        chapterReady = false;
         applyTypography();
 
         if (goToEnd && prefs.reading_mode === 'paged') {
@@ -367,9 +783,50 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             layoutPagination(targetOffset);
         }
 
+        chapterReady = true;
         updateFooterInfo();
         scheduleProgressSave();
         if (drawerOpen) renderDrawer();
+
+        if (!initialLoadDone) {
+            initialLoadDone = true;
+            renderChapterCombTicks();
+            // „Wo war ich?“-Kontextbrücke nach > 4 Std. Pause (#2)
+            maybeShowContextBridge({
+                slot: document.getElementById('r-extras-slot'),
+                book,
+                contentEl,
+                currentOffset: targetOffset || estimateCurrentCharOffset(),
+                highlights,
+            });
+            // Auto-Offline-Buchcache still im Hintergrund (#19)
+            if (!isShared && state.user && navigator.onLine && chapters.length <= 80) {
+                setTimeout(() => {
+                    if (!isDestroyed) cacheBookForOffline(bookId).catch(() => {});
+                }, 2500);
+            }
+        }
+
+        // Nach Font- oder Bild-Ladevorgang sauber auf die Zielposition nachjustieren
+        const loadedChapter = currentChapter;
+        const anchorTarget = goToEnd ? null : targetOffset;
+        const reanchor = () => {
+            if (isDestroyed || currentChapter !== loadedChapter) return;
+            if (goToEnd && prefs.reading_mode === 'paged') {
+                layoutPagination();
+                currentPage = Math.max(0, totalPages - 1);
+                columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
+                updateFooterInfo();
+            } else if (anchorTarget && anchorTarget > 0) {
+                layoutPagination(anchorTarget);
+            }
+        };
+        if (document.fonts && document.fonts.ready) {
+            document.fonts.ready.then(reanchor).catch(() => {});
+        }
+        contentEl.querySelectorAll('img').forEach((img) => {
+            if (!img.complete) img.addEventListener('load', reanchor, { once: true });
+        });
     }
 
     function cloneViewportSnapshot(shiftHalfLeft = false) {
@@ -408,6 +865,10 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
 
         cancelFlipAnimation();
         const isSpread = shell.classList.contains('is-spread');
+        const stageRect = document.getElementById('r-stage')?.getBoundingClientRect();
+        const vpRect = viewport.getBoundingClientRect();
+        const vpLeft = stageRect ? (vpRect.left - stageRect.left) : 0;
+        const stageW = vpRect.width;
 
         if (anim === 'fade') {
             const oldSnap = viewport.cloneNode(true);
@@ -415,6 +876,9 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             oldSnap.querySelectorAll('[id]').forEach(n => n.removeAttribute('id'));
             const sheet = document.createElement('div');
             sheet.className = 'flip-fade-sheet';
+            sheet.style.left = `${vpLeft}px`;
+            sheet.style.right = 'auto';
+            sheet.style.width = `${stageW}px`;
             sheet.appendChild(oldSnap);
             flipLayer.appendChild(sheet);
 
@@ -425,78 +889,136 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             return;
         }
 
-        // Echte 3D-Buchseiten-Blätteranimation
-        if (isSpread) {
-            const frontSnap = cloneViewportSnapshot(direction === 'next');
-            await applyNewStateFn();
-            const backSnap = cloneViewportSnapshot(direction === 'prev');
+        // Edle gewölbte Papier-Blätteranimation (Apple Books / Kindle Curl – 100 % GPU-flüssig ohne preserve-3d-Flattening)
+        const duration = isSpread ? 640 : 560;
+        const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
 
-            const shadow = document.createElement('div');
-            shadow.className = `flip-under-shadow ${direction === 'next' ? 'right' : 'left'}`;
-            shadow.style.opacity = '1';
+        const oldSnap = cloneViewportSnapshot(false);
+        oldSnap.style.width = `${stageW}px`;
+        oldSnap.style.left = '0px';
+        await applyNewStateFn();
+        const newSnap = cloneViewportSnapshot(false);
+        newSnap.style.width = `${stageW}px`;
+        newSnap.style.left = '0px';
 
-            const sheet = document.createElement('div');
-            sheet.className = `flip-sheet ${direction === 'next' ? 'spread-next' : 'spread-prev'}`;
+        // Bei "next" blättert die alte Seite nach links weg; bei "prev" gleitet die neue Seite von links herein
+        const turningSnap = direction === 'next' ? oldSnap : newSnap;
+        const ghostSnap = turningSnap.cloneNode(true);
 
-            const front = document.createElement('div');
-            front.className = 'flip-face flip-face-front';
-            front.appendChild(frontSnap);
+        const curlStage = document.createElement('div');
+        curlStage.className = 'curl-stage';
+        curlStage.style.left = `${vpLeft}px`;
+        curlStage.style.right = 'auto';
+        curlStage.style.width = `${stageW}px`;
 
-            const back = document.createElement('div');
-            back.className = 'flip-face flip-face-back';
-            back.appendChild(backSnap);
+        const underShadow = document.createElement('div');
+        underShadow.className = 'curl-under-shadow';
 
-            sheet.appendChild(front);
-            sheet.appendChild(back);
-            flipLayer.appendChild(shadow);
-            flipLayer.appendChild(sheet);
+        const pageClip = document.createElement('div');
+        pageClip.className = 'curl-page-clip';
+        pageClip.appendChild(turningSnap);
+        const crease = document.createElement('div');
+        crease.className = 'curl-page-crease';
+        pageClip.appendChild(crease);
 
-            requestAnimationFrame(() => {
-                requestAnimationFrame(() => {
-                    sheet.classList.add('is-turning');
-                    shadow.style.opacity = '0';
-                });
-            });
+        const lip = document.createElement('div');
+        lip.className = 'curl-lip';
+        const lipGhost = document.createElement('div');
+        lipGhost.className = 'curl-lip-ghost';
+        lipGhost.style.width = `${stageW}px`;
+        lipGhost.appendChild(ghostSnap);
+        const lipSheen = document.createElement('div');
+        lipSheen.className = 'curl-lip-sheen';
+        lip.appendChild(lipGhost);
+        lip.appendChild(lipSheen);
 
-            const timer = setTimeout(() => { flipLayer.innerHTML = ''; flipCancel = null; }, 460);
-            flipCancel = () => { clearTimeout(timer); flipLayer.innerHTML = ''; };
-        } else {
-            const oldSnap = cloneViewportSnapshot(false);
-            oldSnap.style.width = '100%';
-            await applyNewStateFn();
-            const newSnap = cloneViewportSnapshot(false);
-            newSnap.style.width = '100%';
+        curlStage.appendChild(underShadow);
+        curlStage.appendChild(pageClip);
+        curlStage.appendChild(lip);
+        flipLayer.appendChild(curlStage);
 
-            const shadow = document.createElement('div');
-            shadow.className = 'flip-under-shadow full';
-            shadow.style.opacity = '1';
+        let rafId = null;
+        const startTime = performance.now();
 
-            const sheet = document.createElement('div');
-            sheet.className = `flip-sheet ${direction === 'next' ? 'single-next' : 'single-prev'}`;
+        const renderFrame = (now) => {
+            const rawT = Math.min(1, (now - startTime) / duration);
+            const t = direction === 'next' ? rawT : (1 - rawT);
+            const e = ease(t);
 
-            const face = document.createElement('div');
-            face.className = 'flip-face flip-face-front';
-            face.appendChild(direction === 'next' ? oldSnap : newSnap);
+            // Position der gebogenen Blattkante (läuft sanft von rechts nach links)
+            const peelX = stageW * (1 - e);
+            // Gewölbter Papier-Umschlag schwillt in der Mitte organisch an und läuft weich aus
+            const archBell = Math.sin(Math.PI * e);
+            const maxLipW = Math.min(isSpread ? stageW * 0.24 : stageW * 0.30, 180);
+            const lipW = Math.max(2, maxLipW * archBell);
+            const lipLeft = Math.max(-lipW * 0.4, peelX - lipW * 0.82);
+            const skewDeg = -1.4 * archBell;
 
-            sheet.appendChild(face);
-            flipLayer.appendChild(shadow);
-            flipLayer.appendChild(sheet);
+            pageClip.style.width = `${Math.max(0, peelX).toFixed(1)}px`;
+            crease.style.opacity = String(Math.min(1, archBell * 1.4).toFixed(3));
 
-            requestAnimationFrame(() => {
-                requestAnimationFrame(() => {
-                    sheet.classList.add('is-turning');
-                    shadow.style.opacity = '0';
-                });
-            });
+            lip.style.width = `${lipW.toFixed(1)}px`;
+            lip.style.transform = `translate3d(${lipLeft.toFixed(1)}px, 0, 0) skewY(${skewDeg.toFixed(2)}deg)`;
+            lip.style.opacity = String(Math.min(1, archBell * 2.4).toFixed(3));
+            // Gespiegelte Rückseite passend zur Blattkante mitführen
+            lipGhost.style.transform = `translateX(${(-(stageW - peelX)).toFixed(1)}px) scaleX(-1)`;
 
-            const timer = setTimeout(() => { flipLayer.innerHTML = ''; flipCancel = null; }, 380);
-            flipCancel = () => { clearTimeout(timer); flipLayer.innerHTML = ''; };
+            underShadow.style.transform = `translate3d(${Math.max(0, peelX - 6).toFixed(1)}px, 0, 0)`;
+            underShadow.style.opacity = String((archBell * 0.95).toFixed(3));
+
+            if (rawT < 1) {
+                rafId = requestAnimationFrame(renderFrame);
+            } else {
+                flipLayer.innerHTML = '';
+                flipCancel = null;
+            }
+        };
+
+        rafId = requestAnimationFrame(renderFrame);
+        flipCancel = () => {
+            if (rafId) cancelAnimationFrame(rafId);
+            flipLayer.innerHTML = '';
+        };
+    }
+
+    function onTurnFeedback(isChapterChange = false) {
+        // Kontext-Brücke beim ersten Blättern sanft schließen
+        const bridge = document.getElementById('r-context-bridge');
+        if (bridge) bridge.remove();
+
+        if (prefs.haptic_turn !== false) triggerHaptic(0);
+        if (prefs.turn_sound) playPageTurnSound();
+
+        // Persönliches WPM & Sitzung tracken (#3, #24)
+        const chChars = chapters[currentChapter]?.char_count || 0;
+        const wordsPerPage = totalPages > 0 ? Math.round((chChars / 5.5) / totalPages) : 180;
+        sessionTracker.notePageTurn(wordsPerPage);
+
+        // Auto-Zen nach 2 Seitenwechseln (#14)
+        if (prefs.auto_zen !== false && !zenMode && !settingsOpen && !drawerOpen && !ambientOpen) {
+            autoZenTurnCount++;
+            if (autoZenTurnCount >= 2) {
+                setZenState(true, true);
+            }
         }
+
+        // Einschlaftimer „Am Kapitelende“ (#18)
+        if (isChapterChange && sleepAtChapterEnd) {
+            sleepAtChapterEnd = false;
+            stopAmbient(1200);
+            setScreenKeepAwake(false);
+            updateSleepBadge();
+            toast('Kapitelende erreicht · Gute Nacht.');
+        }
+
+        // Wake-Lock Inaktivitäts-Timer zurücksetzen
+        resetWakeInactivity();
     }
 
     function nextPage() {
         if (prefs.reading_mode === 'scroll') return;
         if (currentPage + 1 < totalPages) {
+            onTurnFeedback(false);
             runPageTurn('next', () => {
                 currentPage++;
                 columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
@@ -504,13 +1026,25 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                 scheduleProgressSave();
             });
         } else if (currentChapter + 1 < chapters.length) {
+            onTurnFeedback(true);
             runPageTurn('next', () => loadChapter(currentChapter + 1, 0, false));
+        } else {
+            // Buch-Ausklang-Ritual nach der letzten Seite (#22)
+            saveProgressNow({ keepalive: false });
+            sessionTracker.flush();
+            openAusklangOverlay({
+                slot: document.getElementById('r-extras-slot'),
+                book,
+                highlights,
+                sessionSec: sessionTracker.getElapsedSec(),
+            });
         }
     }
 
     function prevPage() {
         if (prefs.reading_mode === 'scroll') return;
         if (currentPage > 0) {
+            onTurnFeedback(false);
             runPageTurn('prev', () => {
                 currentPage--;
                 columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
@@ -518,6 +1052,7 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                 scheduleProgressSave();
             });
         } else if (currentChapter > 0) {
+            onTurnFeedback(true);
             runPageTurn('prev', () => loadChapter(currentChapter - 1, 0, true));
         }
     }
@@ -548,11 +1083,13 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         if (zenMode) {
             settingsOpen = false;
             renderSettingsPopover();
-            flashZenPill();
-            if (syncFullscreen && document.documentElement.requestFullscreen && !document.fullscreenElement) {
+            if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
+                flashZenPill();
+            }
+            if (syncFullscreen && !window.BooklyAndroid && document.documentElement.requestFullscreen && !document.fullscreenElement) {
                 document.documentElement.requestFullscreen().catch(() => {});
             }
-        } else if (syncFullscreen && document.fullscreenElement) {
+        } else if (syncFullscreen && !window.BooklyAndroid && document.fullscreenElement) {
             document.exitFullscreen().catch(() => {});
         }
         setTimeout(() => layoutPagination(estimateCurrentCharOffset()), 260);
@@ -573,25 +1110,158 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         } catch { /* silent */ }
     }
 
+    function resetWakeInactivity() {
+        clearTimeout(wakeInactivityTimer);
+        setScreenKeepAwake(true);
+        wakeInactivityTimer = setTimeout(() => {
+            setScreenKeepAwake(false);
+        }, 8 * 60 * 1000);
+    }
+
+    function updateSleepBadge() {
+        const badge = document.getElementById('r-sleep-badge');
+        if (!badge) return;
+        if (sleepAtChapterEnd) {
+            badge.hidden = false;
+            badge.textContent = '☾ Kapitelende';
+        } else if (sleepEndMs > Date.now()) {
+            const remMin = Math.max(1, Math.ceil((sleepEndMs - Date.now()) / 60000));
+            badge.hidden = false;
+            badge.textContent = `☾ ${remMin}m`;
+        } else {
+            badge.hidden = true;
+            badge.textContent = '';
+        }
+    }
+
+    function cancelSleepTimer() {
+        clearTimeout(sleepTimerId);
+        clearInterval(sleepTickId);
+        sleepTimerId = null;
+        sleepTickId = null;
+        sleepEndMs = 0;
+        sleepAtChapterEnd = false;
+        updateSleepBadge();
+    }
+
+    function setSleepTimer(mode) {
+        cancelSleepTimer();
+        if (mode === 'off') {
+            toast('Einschlaftimer aus.');
+            return;
+        }
+        if (mode === 'chapter') {
+            sleepAtChapterEnd = true;
+            updateSleepBadge();
+            toast('Einschlaftimer: am Kapitelende.');
+            return;
+        }
+        const mins = parseInt(mode, 10);
+        if (!mins || mins <= 0) return;
+        sleepEndMs = Date.now() + mins * 60000;
+        updateSleepBadge();
+        sleepTickId = setInterval(updateSleepBadge, 15000);
+        sleepTimerId = setTimeout(() => {
+            stopAmbient(3000);
+            setScreenKeepAwake(false);
+            prefs.dimmer_level = Math.min(0.6, Math.max(prefs.dimmer_level || 0, 0.45));
+            applyDimmer();
+            cancelSleepTimer();
+            toast('Einschlaftimer abgelaufen · Gute Nacht.');
+        }, mins * 60000);
+        toast(`Einschlaftimer: ${mins} Min.`);
+    }
+
+    function renderAmbientPopover() {
+        const slot = document.getElementById('r-ambient-slot');
+        if (!ambientOpen) { slot.innerHTML = ''; return; }
+        const amb = getAmbientState();
+        slot.innerHTML = `
+            <div class="reader-popover" id="r-ambient-pop">
+                <div class="pop-section">
+                    <div class="pop-label"><span>Klangwelten (100 % offline)</span></div>
+                    <div class="ambient-grid">
+                        ${AMBIENT_PRESETS.map(p => `
+                            <button class="ambient-chip ${amb.preset === p.key ? 'active' : ''}" data-amb="${p.key}" type="button">
+                                <span class="ambient-chip-icon">${p.icon}</span>
+                                <span>${p.label}</span>
+                            </button>
+                        `).join('')}
+                    </div>
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label"><span>Lautstärke</span><span>${Math.round((prefs.ambient_volume || 0.35) * 100)} %</span></div>
+                    <input type="range" min="0.05" max="1" step="0.05" value="${prefs.ambient_volume || 0.35}" id="p-amb-vol" style="width:100%">
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label"><span>Einschlaftimer</span></div>
+                    <div class="seg-group">
+                        <button class="seg-btn ${!sleepEndMs && !sleepAtChapterEnd ? 'active' : ''}" data-sleep="off">Aus</button>
+                        <button class="seg-btn" data-sleep="15">15m</button>
+                        <button class="seg-btn" data-sleep="30">30m</button>
+                        <button class="seg-btn" data-sleep="45">45m</button>
+                        <button class="seg-btn ${sleepAtChapterEnd ? 'active' : ''}" data-sleep="chapter">Kap.</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        slot.querySelectorAll('[data-amb]').forEach(btn => btn.addEventListener('click', () => {
+            const key = btn.dataset.amb;
+            prefs.ambient_sound = key;
+            startAmbient(key, prefs.ambient_volume || 0.35);
+            renderAmbientPopover();
+            savePrefs();
+        }));
+        slot.querySelector('#p-amb-vol')?.addEventListener('input', (e) => {
+            prefs.ambient_volume = parseFloat(e.target.value);
+            setAmbientVolume(prefs.ambient_volume);
+            renderAmbientPopover();
+            savePrefs();
+        });
+        slot.querySelectorAll('[data-sleep]').forEach(btn => btn.addEventListener('click', () => {
+            setSleepTimer(btn.dataset.sleep);
+            renderAmbientPopover();
+        }));
+    }
+
     /* ---------- Typografie-Einstellungen Popover ---------- */
     function renderSettingsPopover() {
         const slot = document.getElementById('r-settings-slot');
         if (!settingsOpen) { slot.innerHTML = ''; return; }
+        const profile = resolveReaderProfile(prefs);
+        const themeChoices = [['paper', 'Papier'], ['warm', 'Abend'], ['night', 'Nacht'], ['oled', 'OLED']]
+            .filter(([key]) => themeForSlot(key, profile.slot) === key);
         slot.innerHTML = `
-            <div class="reader-popover" id="r-settings-pop">
+            <div class="reader-popover" id="r-settings-pop" style="max-height:78vh;overflow-y:auto">
                 <div class="pop-section">
-                    <div class="pop-label">Papier & Licht</div>
+                    <div class="pop-label">Schnell-Profile</div>
                     <div class="seg-group">
-                        <button class="seg-btn ${prefs.reader_theme === 'paper' ? 'active' : ''}" data-set="reader_theme:paper">Naturpapier</button>
-                        <button class="seg-btn ${prefs.reader_theme === 'warm' ? 'active' : ''}" data-set="reader_theme:warm">Abendlicht</button>
-                        <button class="seg-btn ${prefs.reader_theme === 'night' ? 'active' : ''}" data-set="reader_theme:night">Nacht</button>
+                        ${Object.entries(READING_PRESETS).map(([k, p]) => `
+                            <button class="seg-btn" data-preset-profile="${k}" type="button">${p.label}</button>
+                        `).join('')}
+                    </div>
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label">App-Design</div>
+                    <div class="seg-group">
+                        ${UI_MODES.map(m => `
+                            <button class="seg-btn ${getUiMode() === m ? 'active' : ''}" data-ui-mode-set="${m}" type="button">${UI_MODE_META[m].icon} ${UI_MODE_META[m].label}</button>
+                        `).join('')}
+                    </div>
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label"><span>Papier & Licht</span><span>${profile.slot === 'night' ? '☾ Nachtmodus' : '☀ Tagmodus'}</span></div>
+                    <div class="seg-group">
+                        ${themeChoices.map(([key, label]) => `
+                            <button class="seg-btn ${profile.theme === key ? 'active' : ''}" data-set="reader_theme:${key}" type="button">${label}</button>
+                        `).join('')}
                     </div>
                 </div>
                 <div class="pop-section">
                     <div class="pop-label">Schriftfarbe (Tinte)</div>
                     <div class="ink-row">
                         ${INK_OPTIONS.map(opt => `
-                            <button class="ink-btn ${(prefs.ink_color || 'ink') === opt.key ? 'active' : ''}" data-set="ink_color:${opt.key}" type="button" title="${opt.label}">
+                            <button class="ink-btn ${profile.ink === opt.key ? 'active' : ''}" data-set="ink_color:${opt.key}" type="button" title="${opt.label}">
                                 <span class="ink-swatch" style="background:${opt.swatch}"></span>
                                 <span>${opt.label}</span>
                             </button>
@@ -616,6 +1286,22 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                     <input type="range" min="1.45" max="2.0" step="0.05" value="${prefs.line_height}" id="p-line-height" style="width:100%">
                 </div>
                 <div class="pop-section">
+                    <div class="pop-label"><span>Buchmaß (Zeilenbreite)</span><span>${prefs.measure_ch || 64} Zeichen</span></div>
+                    <input type="range" min="52" max="74" step="2" value="${prefs.measure_ch || 64}" id="p-measure" style="width:100%">
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label"><span>Abend-Dimmer (oder linker Rand wischen)</span><span>${Math.round((prefs.dimmer_level || 0) * 100)} %</span></div>
+                    <input type="range" min="0" max="0.65" step="0.05" value="${prefs.dimmer_level || 0}" id="p-dimmer" style="width:100%">
+                </div>
+                <div class="pop-section">
+                    <div class="pop-label">Fokus-Linse</div>
+                    <div class="seg-group">
+                        <button class="seg-btn ${(prefs.focus_mode || 'off') === 'off' ? 'active' : ''}" data-set="focus_mode:off">Aus</button>
+                        <button class="seg-btn ${prefs.focus_mode === 'paragraph' ? 'active' : ''}" data-set="focus_mode:paragraph">Absatz</button>
+                        <button class="seg-btn ${prefs.focus_mode === 'line' ? 'active' : ''}" data-set="focus_mode:line">Lesebalken</button>
+                    </div>
+                </div>
+                <div class="pop-section">
                     <div class="pop-label">Ränder & Satz</div>
                     <div class="seg-group" style="margin-bottom:6px">
                         <button class="seg-btn ${prefs.margin_size === 'narrow' ? 'active' : ''}" data-set="margin_size:narrow">Schmal</button>
@@ -625,6 +1311,7 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                     <div class="seg-group">
                         <button class="seg-btn ${prefs.text_align === 'justify' ? 'active' : ''}" data-set="text_align:justify">Blocksatz</button>
                         <button class="seg-btn ${prefs.text_align === 'left' ? 'active' : ''}" data-set="text_align:left">Flattersatz</button>
+                        <button class="seg-btn ${(prefs.font_weight || 400) === 500 ? 'active' : ''}" data-set="font_weight:${(prefs.font_weight || 400) === 500 ? 400 : 500}">${(prefs.font_weight || 400) === 500 ? 'Kräftig' : 'Normal'}</button>
                     </div>
                 </div>
                 <div class="pop-section">
@@ -640,23 +1327,55 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
                         <button class="seg-btn ${prefs.page_turn_anim === 'none' ? 'active' : ''}" data-set="page_turn_anim:none">Ohne</button>
                     </div>
                 </div>
+                <div class="pop-section">
+                    <div class="pop-label">Papiertextur</div>
+                    <div class="seg-group">
+                        <button class="seg-btn ${resolvePaperGrainLevel() === 'off' ? 'active' : ''}" data-set="paper_grain_level:off">Aus</button>
+                        <button class="seg-btn ${resolvePaperGrainLevel() === 'subtle' ? 'active' : ''}" data-set="paper_grain_level:subtle">Fein</button>
+                        <button class="seg-btn ${resolvePaperGrainLevel() === 'strong' ? 'active' : ''}" data-set="paper_grain_level:strong">Spürbar</button>
+                    </div>
+                </div>
                 <div class="pop-section" style="display:flex;flex-direction:column;gap:6px">
-                    <label class="checkbox-row" style="font-size:13px">
-                        <input type="checkbox" id="p-indent" ${prefs.first_line_indent ? 'checked' : ''}> Erstzeileneinzug (Buchsatz)
-                    </label>
-                    <label class="checkbox-row" style="font-size:13px">
-                        <input type="checkbox" id="p-grain" ${prefs.paper_grain ? 'checked' : ''}> Subtile Papiertextur
-                    </label>
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-indent" ${prefs.first_line_indent ? 'checked' : ''}> Erstzeileneinzug (Buchsatz)</label>
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-dropcaps" ${prefs.drop_caps !== false ? 'checked' : ''}> Verlags-Initialen & Kapitelauftakt</label>
+                    ${!isShared ? `<label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-shared-hl" ${prefs.show_shared_highlights !== false ? 'checked' : ''}> Notizen geteilter Mitglieder anzeigen</label>` : ''}
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-aura" ${prefs.cover_aura !== false ? 'checked' : ''}> Cover-Farbstimmung (Aura)</label>
+                    ${window.matchMedia('(pointer: coarse), (max-width: 720px)').matches ? '' : `<label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-edge" ${prefs.book_edge_indicator !== false ? 'checked' : ''}> Physischer Buchschnitt-Indikator</label>`}
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-autozen" ${prefs.auto_zen !== false ? 'checked' : ''}> Auto-Zen beim Lesen</label>
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-haptic" ${prefs.haptic_turn !== false ? 'checked' : ''}> Haptik beim Blättern</label>
+                    <label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-turnsound" ${prefs.turn_sound ? 'checked' : ''}> Flüsterleises Papierrascheln</label>
+                    ${window.BooklyAndroid?.hasLightSensor?.() ? `<label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-autobright" ${prefs.auto_brightness !== false ? 'checked' : ''}> Auto-Helligkeit (dunkelt bei wenig Licht ab)</label>` : ''}
+                    ${window.BooklyAndroid ? `<label class="checkbox-row" style="font-size:13px"><input type="checkbox" id="p-volkeys" ${prefs.volume_keys_turn !== false ? 'checked' : ''}> Lautstärketasten zum Blättern</label>` : ''}
                 </div>
             </div>
         `;
 
-        slot.querySelectorAll('[data-set]').forEach(btn => btn.addEventListener('click', () => {
-            const [k, v] = btn.dataset.set.split(':');
-            prefs[k] = v;
+        slot.querySelectorAll('[data-preset-profile]').forEach(btn => btn.addEventListener('click', () => {
+            const p = READING_PRESETS[btn.dataset.presetProfile];
+            if (!p) return;
+            const { reader_theme: presetTheme, ink_color: presetInk, label, ...rest } = p;
+            const profileSlot = resolveReaderSlot();
+            Object.assign(prefs, rest);
+            prefs[`reader_theme_${profileSlot}`] = themeForSlot(presetTheme, profileSlot);
+            prefs[`ink_color_${profileSlot}`] = presetInk;
             applyTypography();
             renderSettingsPopover();
             savePrefs();
+            toast(`Lese-Profil „${p.label}“ aktiviert.`);
+        }));
+        slot.querySelectorAll('[data-set]').forEach(btn => btn.addEventListener('click', () => {
+            const [rawK, rawV] = btn.dataset.set.split(':');
+            const k = rawK === 'reader_theme' || rawK === 'ink_color' ? `${rawK}_${resolveReaderSlot()}` : rawK;
+            prefs[k] = k === 'font_weight' ? parseInt(rawV, 10) : rawV;
+            if (k === 'paper_grain_level') {
+                prefs.paper_grain = rawV !== 'off';
+            }
+            applyTypography();
+            renderSettingsPopover();
+            savePrefs();
+        }));
+        slot.querySelectorAll('[data-ui-mode-set]').forEach(btn => btn.addEventListener('click', () => {
+            setUiMode(btn.dataset.uiModeSet);
         }));
         slot.querySelector('#p-font-size').addEventListener('input', (e) => {
             prefs.font_size = parseInt(e.target.value, 10);
@@ -670,15 +1389,43 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             renderSettingsPopover();
             savePrefs();
         });
-        slot.querySelector('#p-indent').addEventListener('change', (e) => {
-            prefs.first_line_indent = e.target.checked;
+        slot.querySelector('#p-measure').addEventListener('input', (e) => {
+            prefs.measure_ch = parseInt(e.target.value, 10);
             applyTypography();
+            renderSettingsPopover();
             savePrefs();
         });
-        slot.querySelector('#p-grain').addEventListener('change', (e) => {
-            prefs.paper_grain = e.target.checked;
-            applyTypography();
+        slot.querySelector('#p-dimmer').addEventListener('input', (e) => {
+            prefs.dimmer_level = parseFloat(e.target.value);
+            applyDimmer();
+            renderSettingsPopover();
             savePrefs();
+        });
+        const bindCheck = (id, key, extra) => {
+            slot.querySelector(id)?.addEventListener('change', (e) => {
+                prefs[key] = e.target.checked;
+                if (extra) extra(e.target.checked);
+                applyTypography();
+                savePrefs();
+            });
+        };
+        bindCheck('#p-indent', 'first_line_indent');
+        bindCheck('#p-dropcaps', 'drop_caps');
+        bindCheck('#p-shared-hl', 'show_shared_highlights', () => {
+            applyVisibleHighlights();
+            renderChapterCombTicks();
+            if (drawerOpen) renderDrawer();
+        });
+        bindCheck('#p-aura', 'cover_aura');
+        bindCheck('#p-edge', 'book_edge_indicator');
+        bindCheck('#p-autozen', 'auto_zen');
+        bindCheck('#p-haptic', 'haptic_turn');
+        bindCheck('#p-turnsound', 'turn_sound');
+        bindCheck('#p-autobright', 'auto_brightness', (v) => {
+            try { window.BooklyAndroid?.setAutoBrightness?.(v); } catch { /* silent */ }
+        });
+        bindCheck('#p-volkeys', 'volume_keys_turn', (v) => {
+            try { window.BooklyAndroid?.setVolumeKeyPaging?.(v); } catch { /* silent */ }
         });
     }
 
@@ -689,24 +1436,67 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
 
         let bodyHtml = '';
         if (drawerTab === 'toc') {
-            bodyHtml = chapters.map(ch => `
-                <button class="toc-item ${ch.index === currentChapter ? 'active' : ''}" data-go-ch="${ch.index}">
-                    ${esc(ch.title)}
-                </button>
-            `).join('');
-        } else if (drawerTab === 'highlights') {
+            const maxPct = Math.round(maxState.progress * 100);
+            const maxChTitle = chapters[maxState.chapter_index]?.title || `Kapitel ${maxState.chapter_index + 1}`;
+            const ahead = isFurthestAhead();
+            const furthestCard = `
+                <div class="toc-furthest-card">
+                    <div class="toc-furthest-title">Weitester Lesestand</div>
+                    <div class="toc-furthest-info">${esc(maxChTitle)} · ${maxPct} %</div>
+                    <div class="toc-furthest-actions">
+                        ${ahead ? `<button class="btn btn-primary btn-sm" id="toc-jump-max" type="button">» Dorthin springen</button>` : ''}
+                        <button class="btn btn-ghost btn-sm" id="toc-set-max" type="button">Aktuelle Seite als Stand setzen</button>
+                    </div>
+                </div>
+            `;
+            bodyHtml = furthestCard + chapters.map(ch => {
+                const reached = ch.index <= maxState.chapter_index && (maxState.progress > 0.005 || maxState.chapter_index > 0);
+                return `
+                    <button class="toc-item ${ch.index === currentChapter ? 'active' : ''} ${reached ? 'is-reached' : ''}" data-go-ch="${ch.index}">
+                        <span>${esc(ch.title)}</span>
+                        ${reached ? '<span class="toc-reached-mark" title="Bereits erreicht">✓</span>' : ''}
+                    </button>
+                `;
+            }).join('');
+        } else if (drawerTab === 'bookmarks') {
             bodyHtml = `
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-                    <span style="font-size:12px;color:var(--ink-muted)">${highlights.length} Markierungen</span>
-                    ${highlights.length > 0 ? `<a class="btn btn-sm" href="${apiUrl(`/api/books/${bookId}/highlights/export`)}" target="_blank">Als Markdown (.md)</a>` : ''}
+                    <span style="font-size:12px;color:var(--ink-muted)">${bookmarks.length} Seiden-Lesezeichen</span>
+                    <button class="btn btn-sm" id="bm-add-here" type="button">+ Hier setzen</button>
                 </div>
-                ${highlights.length === 0 ? '<p style="font-size:14px;color:var(--ink-muted)">Markiere beliebigen Text im Buch, um Zitate und Notizen festzuhalten.</p>' : highlights.map(hl => `
-                    <div class="hl-card" data-jump-hl="${hl.id}">
+                ${bookmarks.length === 0 ? '<p style="font-size:14px;color:var(--ink-muted)">Tippe oben rechts auf das Seidenbändchen, um eine Seite zu merken.</p>' : bookmarks.map(bm => `
+                    <div class="hl-card" data-jump-bm="${bm.id}" style="cursor:pointer">
+                        <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:3px">${esc(chapters[bm.chapter_index]?.title || ('Kapitel ' + (bm.chapter_index + 1)))}</div>
+                        ${bm.excerpt ? `<div style="font-size:13px;font-family:var(--font-serif);font-style:italic;color:var(--ink)">„${esc(bm.excerpt)}“</div>` : ''}
+                        <div class="hl-card-foot">
+                            <span>${esc(bm.label || 'Lesezeichen')}</span>
+                            <button class="btn btn-ghost btn-sm" data-del-bm="${bm.id}" style="padding:2px 6px">Löschen</button>
+                        </div>
+                    </div>
+                `).join('')}
+            `;
+        } else if (drawerTab === 'highlights') {
+            const ownHls = highlights.filter(h => h.is_own !== false);
+            const sharedHls = prefs.show_shared_highlights !== false ? highlights.filter(h => h.is_own === false) : [];
+            const activeList = (drawerHlScope === 'shared' && sharedHls.length > 0) ? sharedHls : ownHls;
+            bodyHtml = `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+                    ${sharedHls.length > 0 ? `
+                        <div class="seg-group" style="flex:1;min-width:160px">
+                            <button class="seg-btn ${drawerHlScope !== 'shared' ? 'active' : ''}" data-hl-scope="own" type="button">Meine (${ownHls.length})</button>
+                            <button class="seg-btn ${drawerHlScope === 'shared' ? 'active' : ''}" data-hl-scope="shared" type="button">Mitglieder (${sharedHls.length})</button>
+                        </div>
+                    ` : `<span style="font-size:12px;color:var(--ink-muted)">${ownHls.length} Markierungen</span>`}
+                    ${ownHls.length > 0 ? `<a class="btn btn-sm" href="${apiUrl(`/api/books/${bookId}/highlights/export`)}" target="_blank">Als .md</a>` : ''}
+                </div>
+                ${activeList.length === 0 ? '<p style="font-size:14px;color:var(--ink-muted)">Markiere beliebigen Text im Buch, um Zitate und Notizen festzuhalten.</p>' : activeList.map(hl => `
+                    <div class="hl-card ${hl.is_own === false ? 'hl-card-shared' : ''}" data-jump-hl="${hl.id}">
+                        ${hl.is_own === false && hl.author_name ? `<div style="font-size:11px;color:var(--ink-muted);margin-bottom:4px">Notiz von <strong>${esc(hl.author_name)}</strong></div>` : ''}
                         <div class="hl-card-quote" data-color="${esc(hl.color)}">${esc(hl.quote_exact)}</div>
                         ${hl.note ? `<div class="hl-card-note">${esc(hl.note)}</div>` : ''}
                         <div class="hl-card-foot">
                             <span>${esc(chapters[hl.chapter_index]?.title || ('Kapitel ' + (hl.chapter_index + 1)))}</span>
-                            <button class="btn btn-ghost btn-sm" data-del-hl="${hl.id}" style="padding:2px 6px">Löschen</button>
+                            ${hl.is_own !== false ? `<button class="btn btn-ghost btn-sm" data-del-hl="${hl.id}" style="padding:2px 6px">Löschen</button>` : '<span style="font-size:10.5px;opacity:0.7">Geteilt</span>'}
                         </div>
                     </div>
                 `).join('')}
@@ -725,12 +1515,16 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             <div class="reader-drawer-backdrop" id="r-drawer-close"></div>
             <aside class="reader-drawer">
                 <div class="drawer-header">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-                        <strong style="font-family:var(--font-serif);font-size:16px">${esc(book.title)}</strong>
-                        <button class="btn btn-ghost btn-sm" id="r-drawer-x">✕</button>
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+                        <strong style="font-family:var(--font-serif);font-size:16px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(book.title)}</strong>
+                        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
+                            ${!isShared ? `<button class="btn btn-ghost btn-sm" id="r-drawer-feedback" type="button" title="Roman-Feedback geben oder bearbeiten">★ Feedback</button>` : ''}
+                            <button class="btn btn-ghost btn-sm" id="r-drawer-x">✕</button>
+                        </div>
                     </div>
                     <div class="modal-tabs" style="margin-bottom:0">
                         <button class="modal-tab ${drawerTab === 'toc' ? 'active' : ''}" data-dtab="toc">Inhalt</button>
+                        ${!isShared ? `<button class="modal-tab ${drawerTab === 'bookmarks' ? 'active' : ''}" data-dtab="bookmarks">Lesez. (${bookmarks.length})</button>` : ''}
                         ${!isShared ? `<button class="modal-tab ${drawerTab === 'highlights' ? 'active' : ''}" data-dtab="highlights">Notizen (${highlights.length})</button>` : ''}
                         <button class="modal-tab ${drawerTab === 'search' ? 'active' : ''}" data-dtab="search">Suche</button>
                     </div>
@@ -741,6 +1535,15 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
 
         slot.querySelector('#r-drawer-close').onclick = () => { drawerOpen = false; renderDrawer(); };
         slot.querySelector('#r-drawer-x').onclick = () => { drawerOpen = false; renderDrawer(); };
+        slot.querySelector('#r-drawer-feedback')?.addEventListener('click', () => {
+            drawerOpen = false;
+            renderDrawer();
+            openFeedbackModal(book);
+        });
+        slot.querySelectorAll('[data-hl-scope]').forEach(btn => btn.addEventListener('click', () => {
+            drawerHlScope = btn.dataset.hlScope;
+            renderDrawer();
+        }));
         slot.querySelectorAll('[data-dtab]').forEach(t => t.addEventListener('click', () => {
             drawerTab = t.dataset.dtab;
             renderDrawer();
@@ -748,10 +1551,49 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         }));
 
         slot.querySelectorAll('[data-go-ch]').forEach(btn => btn.addEventListener('click', () => {
+            pushThumbAnchor();
             drawerOpen = false;
             renderDrawer();
             loadChapter(parseInt(btn.dataset.goCh, 10), 0);
         }));
+        slot.querySelector('#bm-add-here')?.addEventListener('click', async () => {
+            await toggleSilkBookmark(true);
+            renderDrawer();
+        });
+        slot.querySelectorAll('[data-jump-bm]').forEach(card => card.addEventListener('click', async (e) => {
+            if (e.target.closest('[data-del-bm]')) return;
+            const bm = bookmarks.find(b => b.id === parseInt(card.dataset.jumpBm, 10));
+            if (!bm) return;
+            pushThumbAnchor();
+            drawerOpen = false;
+            renderDrawer();
+            if (bm.chapter_index !== currentChapter) {
+                await loadChapter(bm.chapter_index, bm.char_offset);
+            } else {
+                layoutPagination(bm.char_offset);
+                updateFooterInfo();
+            }
+        }));
+        slot.querySelectorAll('[data-del-bm]').forEach(btn => btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const id = parseInt(btn.dataset.delBm, 10);
+            await api(`/api/bookmarks/${id}`, { method: 'DELETE' }).catch(() => {});
+            bookmarks = bookmarks.filter(b => b.id !== id);
+            updateFooterInfo();
+            renderDrawer();
+            toast('Lesezeichen entfernt.');
+        }));
+        slot.querySelector('#toc-jump-max')?.addEventListener('click', () => {
+            drawerOpen = false;
+            renderDrawer();
+            jumpToFurthest();
+        });
+        slot.querySelector('#toc-set-max')?.addEventListener('click', async () => {
+            await saveProgressNow({ keepalive: false, resetMax: true });
+            updateFooterInfo();
+            renderDrawer();
+            toast('Weitester Lesestand auf aktuelle Seite gesetzt.');
+        });
 
         slot.querySelectorAll('[data-jump-hl]').forEach(card => card.addEventListener('click', async (e) => {
             if (e.target.closest('[data-del-hl]')) return;
@@ -771,7 +1613,8 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             const id = parseInt(btn.dataset.delHl, 10);
             await api(`/api/highlights/${id}`, { method: 'DELETE' });
             highlights = highlights.filter(h => h.id !== id);
-            applyHighlightsToDom(contentEl, highlights.filter(h => h.chapter_index === currentChapter));
+            applyVisibleHighlights();
+            renderChapterCombTicks();
             renderDrawer();
             toast('Markierung entfernt.');
         }));
@@ -833,119 +1676,436 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
         `;
     }
 
+    const selOverlay = document.getElementById('r-sel-overlay');
+    let kindleSel = null; // { start, end, anchorStart, anchorEnd }
+    let longPressTimer = null;
+    let isKindleDragging = false;
+    let draggingHandle = null; // 'start' | 'end' | null
+
+    function copyTextSafe(text) {
+        if (!text) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+        } else {
+            fallbackCopy(text);
+        }
+    }
+    function fallbackCopy(text) {
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+        } catch { /* silent */ }
+    }
+
+    function clearKindleSelection() {
+        kindleSel = null;
+        isKindleDragging = false;
+        draggingHandle = null;
+        if (selOverlay) selOverlay.innerHTML = '';
+    }
+
+    function renderKindleSelectionOverlay() {
+        if (!selOverlay) return;
+        if (!kindleSel || kindleSel.end <= kindleSel.start) {
+            selOverlay.innerHTML = '';
+            return;
+        }
+        const stageRect = document.getElementById('r-stage').getBoundingClientRect();
+        const rects = getClientRectsForCharRange(contentEl, kindleSel.start, kindleSel.end);
+        if (rects.length === 0) {
+            selOverlay.innerHTML = '';
+            return;
+        }
+        const first = rects[0];
+        const last = rects[rects.length - 1];
+        const rectsHtml = rects.map(r => `
+            <div class="sel-rect" style="left:${(r.left - stageRect.left).toFixed(1)}px;top:${(r.top - stageRect.top).toFixed(1)}px;width:${r.width.toFixed(1)}px;height:${r.height.toFixed(1)}px"></div>
+        `).join('');
+
+        selOverlay.innerHTML = `
+            ${rectsHtml}
+            <div class="sel-handle sel-handle-start" id="r-sel-handle-start" style="left:${(first.left - stageRect.left).toFixed(1)}px;top:${(first.bottom - stageRect.top - 4).toFixed(1)}px"></div>
+            <div class="sel-handle sel-handle-end" id="r-sel-handle-end" style="left:${(last.right - stageRect.left).toFixed(1)}px;top:${(last.bottom - stageRect.top - 4).toFixed(1)}px"></div>
+        `;
+
+        const bindHandle = (id, which) => {
+            const el = selOverlay.querySelector(id);
+            if (!el) return;
+            el.addEventListener('touchstart', (e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                draggingHandle = which;
+                const slot = document.getElementById('r-hl-pop-slot');
+                if (slot) slot.innerHTML = '';
+            }, { passive: false });
+        };
+        bindHandle('#r-sel-handle-start', 'start');
+        bindHandle('#r-sel-handle-end', 'end');
+    }
+
+    function getKindleSelectionBoundingRect() {
+        if (!kindleSel) return null;
+        const rects = getClientRectsForCharRange(contentEl, kindleSel.start, kindleSel.end);
+        if (rects.length === 0) return null;
+        let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+        for (const r of rects) {
+            left = Math.min(left, r.left);
+            top = Math.min(top, r.top);
+            right = Math.max(right, r.right);
+            bottom = Math.max(bottom, r.bottom);
+        }
+        return { left, top, right, bottom, width: right - left, height: bottom - top };
+    }
+
     function closeHighlightPopover() {
+        activeHlPopover = null;
+        clearKindleSelection();
         const slot = document.getElementById('r-hl-pop-slot');
         if (slot) slot.innerHTML = '';
     }
 
-    function openHighlightPopover(anchor, rect, existingHl = null) {
+    function isTouchLayout() {
+        return window.innerWidth <= 720 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+    }
+
+    function positionHighlightPopover(popEl, targetRect, { preferAbove = true } = {}) {
+        if (!popEl) return;
+        const pad = 12;
+        const topSafe = zenMode ? 14 : 62;
+        const bottomSafe = zenMode ? 18 : 58;
+        const box = popEl.getBoundingClientRect();
+        const w = box.width || 260;
+        const h = box.height || 108;
+
+        const anchorCenterX = targetRect ? (targetRect.left + targetRect.width / 2) : (window.innerWidth / 2);
+        let left = anchorCenterX - w / 2;
+        left = Math.max(pad, Math.min(window.innerWidth - w - pad, left));
+
+        let top;
+        if (!targetRect) {
+            top = Math.max(topSafe, Math.min(window.innerHeight - h - bottomSafe, 100));
+        } else {
+            const aboveTop = targetRect.top - h - 12;
+            const belowTop = targetRect.bottom + 14;
+            if (preferAbove && aboveTop >= topSafe) {
+                top = aboveTop;
+            } else if (belowTop + h <= window.innerHeight - bottomSafe) {
+                top = belowTop;
+            } else if (aboveTop >= pad) {
+                top = aboveTop;
+            } else {
+                top = Math.max(topSafe, Math.min(window.innerHeight - h - bottomSafe, belowTop));
+            }
+        }
+        top = Math.max(pad, Math.min(window.innerHeight - h - pad, top));
+        popEl.style.left = `${Math.round(left)}px`;
+        popEl.style.top = `${Math.round(top)}px`;
+        popEl.style.visibility = 'visible';
+    }
+
+    function openHighlightPopover(anchor, rect, existingHl = null, { openNoteDirectly = false } = {}) {
         hideNoteTooltip();
+        activeHlPopover = { anchor, existingHl };
         const slot = document.getElementById('r-hl-pop-slot');
-        const left = Math.max(12, Math.min(window.innerWidth - 290, rect.left + rect.width / 2 - 140));
-        const top = Math.max(60, rect.top - 118);
+        const touch = isTouchLayout();
         let pickedColor = existingHl?.color || 'sand';
+        const quoteText = existingHl ? existingHl.quote_exact : (anchor?.quote_exact || '');
+
+        // Read-only Ansicht für Markierungen & Notizen geteilter Mitglieder
+        if (existingHl && existingHl.is_own === false) {
+            slot.innerHTML = `
+                <div class="hl-kindle-bar hl-shared-pop" id="hl-popover-box" style="visibility:hidden;left:12px;top:12px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                        <span style="font-size:11.5px;font-weight:600;color:var(--ink-muted)">
+                            Geteilte ${existingHl.note ? 'Notiz' : 'Markierung'} von <strong style="color:var(--ink)">${esc(existingHl.author_name || 'Mitglied')}</strong>
+                        </span>
+                        <button class="btn btn-ghost btn-sm" id="hl-close-btn" type="button" style="padding:2px 7px" title="Schließen">✕</button>
+                    </div>
+                    ${existingHl.note ? `<div class="hl-kindle-note-preview">${esc(existingHl.note)}</div>` : `<div class="hl-quote-preview" style="font-size:12.5px;color:var(--ink-muted);font-style:italic">„${esc(quoteText.slice(0, 140))}${quoteText.length > 140 ? '…' : ''}“</div>`}
+                    <div class="hl-kindle-actions">
+                        <button class="hl-kindle-btn" id="hl-lookup-btn" type="button">⌕ Nachschlagen</button>
+                        <button class="hl-kindle-btn" id="hl-copy-btn" type="button">⎘ Kopieren</button>
+                    </div>
+                </div>
+            `;
+            const popBox = slot.querySelector('#hl-popover-box');
+            popBox?.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+            popBox?.addEventListener('pointerdown', (e) => e.stopPropagation());
+            popBox?.addEventListener('click', (e) => e.stopPropagation());
+            positionHighlightPopover(popBox, rect, { preferAbove: true });
+
+            slot.querySelector('#hl-close-btn').onclick = () => closeHighlightPopover();
+            slot.querySelector('#hl-copy-btn').onclick = () => {
+                copyTextSafe(quoteText);
+                toast('Zitat kopiert.');
+                closeHighlightPopover();
+            };
+            slot.querySelector('#hl-lookup-btn')?.addEventListener('click', () => {
+                closeHighlightPopover();
+                openLookupPopover({
+                    slot: document.getElementById('r-extras-slot'),
+                    word: quoteText,
+                    bookLang: book.language || 'de',
+                    apiPrefix,
+                    currentChapter,
+                    currentOffset: estimateCurrentCharOffset(),
+                    onJump: async (hit) => {
+                        pushThumbAnchor();
+                        await loadChapter(hit.chapter_index, hit.offset);
+                    },
+                });
+            });
+            return;
+        }
+
+        const saveHighlight = async (colorToSave, noteVal = '') => {
+            const note = String(noteVal).trim();
+            const curAnchor = activeHlPopover?.anchor || anchor;
+            const prevOffset = estimateCurrentCharOffset();
+            try {
+                if (existingHl) {
+                    await api(`/api/highlights/${existingHl.id}`, { method: 'PUT', body: { color: colorToSave, note } });
+                    existingHl.color = colorToSave;
+                    existingHl.note = note;
+                } else {
+                    const payload = { chapter_index: currentChapter, ...curAnchor, color: colorToSave, note };
+                    const res = await api(`/api/books/${bookId}/highlights`, {
+                        method: 'POST',
+                        body: payload,
+                    });
+                    if (res?.highlight) {
+                        res.highlight.is_own = true;
+                        highlights.push(res.highlight);
+                    }
+                    window.getSelection()?.removeAllRanges();
+                }
+                applyVisibleHighlights();
+                renderChapterCombTicks();
+                if (prefs.reading_mode === 'paged') {
+                    const prevTotal = totalPages;
+                    layoutPagination();
+                    if (totalPages !== prevTotal && prevOffset > 0) {
+                        layoutPagination(prevOffset);
+                    }
+                }
+                closeHighlightPopover();
+                if (drawerOpen) renderDrawer();
+                toast(existingHl ? 'Markierung aktualisiert.' : 'Markierung gespeichert.');
+            } catch (err) {
+                toast(err?.message || 'Markierung konnte nicht gespeichert werden.');
+            }
+        };
+
+        // Auf Touch/Smartphone: Schwebende Kindle-Aktionskarte (oder Notiz-Sheet beim Klick auf „Notiz“)
+        if (touch && !openNoteDirectly) {
+            slot.innerHTML = `
+                <div class="hl-kindle-bar" id="hl-popover-box" style="visibility:hidden;left:12px;top:12px">
+                    ${existingHl && existingHl.note ? `<div class="hl-kindle-note-preview">${esc(existingHl.note)}</div>` : ''}
+                    <div class="hl-colors-row">
+                        ${['sand', 'sage', 'rose', 'mist'].map(c => `
+                            <button class="hl-dot ${pickedColor === c ? 'active' : ''}" data-color="${c}" data-pick-color="${c}" type="button" title="${c}"></button>
+                        `).join('')}
+                        ${existingHl ? `<button class="btn btn-danger btn-sm" id="hl-del-btn" type="button" style="margin-left:auto;padding:5px 9px" title="Markierung löschen">🗑</button>` : ''}
+                        <button class="btn btn-ghost btn-sm" id="hl-close-btn" type="button" style="${existingHl ? '' : 'margin-left:auto;'}padding:5px 8px" title="Schließen">✕</button>
+                    </div>
+                    <div class="hl-kindle-actions">
+                        <button class="hl-kindle-btn" id="hl-open-note-btn" type="button">✎ ${existingHl?.note ? 'Notiz' : '+ Notiz'}</button>
+                        <button class="hl-kindle-btn" id="hl-lookup-btn" type="button">⌕ Suche</button>
+                        <button class="hl-kindle-btn" id="hl-copy-btn" type="button">⎘ Kopieren</button>
+                    </div>
+                </div>
+            `;
+
+            const popBox = slot.querySelector('#hl-popover-box');
+            popBox?.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+            popBox?.addEventListener('pointerdown', (e) => e.stopPropagation());
+            popBox?.addEventListener('click', (e) => e.stopPropagation());
+            positionHighlightPopover(popBox, rect, { preferAbove: true });
+
+            slot.querySelectorAll('[data-pick-color]').forEach(btn => btn.addEventListener('click', () => {
+                saveHighlight(btn.dataset.pickColor, existingHl?.note || '');
+            }));
+            slot.querySelector('#hl-open-note-btn').onclick = () => {
+                openHighlightPopover(activeHlPopover?.anchor || anchor, rect, existingHl, { openNoteDirectly: true });
+            };
+            slot.querySelector('#hl-lookup-btn')?.addEventListener('click', () => {
+                closeHighlightPopover();
+                openLookupPopover({
+                    slot: document.getElementById('r-extras-slot'),
+                    word: quoteText,
+                    bookLang: book.language || 'de',
+                    apiPrefix,
+                    currentChapter,
+                    currentOffset: estimateCurrentCharOffset(),
+                    onJump: async (hit) => {
+                        pushThumbAnchor();
+                        await loadChapter(hit.chapter_index, hit.offset);
+                    },
+                });
+            });
+            slot.querySelector('#hl-copy-btn').onclick = () => {
+                copyTextSafe(quoteText);
+                toast('Zitat kopiert.');
+                closeHighlightPopover();
+            };
+            slot.querySelector('#hl-close-btn').onclick = () => {
+                window.getSelection()?.removeAllRanges();
+                closeHighlightPopover();
+            };
+            slot.querySelector('#hl-del-btn')?.addEventListener('click', async () => {
+                try {
+                    await api(`/api/highlights/${existingHl.id}`, { method: 'DELETE' });
+                    highlights = highlights.filter(h => h.id !== existingHl.id);
+                    applyVisibleHighlights();
+                    renderChapterCombTicks();
+                    closeHighlightPopover();
+                    if (drawerOpen) renderDrawer();
+                    toast('Markierung entfernt.');
+                } catch (err) {
+                    toast(err?.message || 'Markierung konnte nicht gelöscht werden.');
+                }
+            });
+            return;
+        }
+
+        const docked = touch;
 
         slot.innerHTML = `
-            <div class="hl-popover" style="left:${left}px;top:${top}px">
+            <div class="hl-popover ${docked ? 'hl-popover-docked' : ''}" id="hl-popover-box" ${docked ? '' : 'style="visibility:hidden;left:12px;top:12px"'}>
+                ${docked && quoteText ? `<div class="hl-quote-preview" id="hl-quote-preview">„${esc(quoteText)}“</div>` : ''}
                 <div class="hl-colors-row">
                     ${['sand', 'sage', 'rose', 'mist'].map(c => `
                         <button class="hl-dot ${pickedColor === c ? 'active' : ''}" data-color="${c}" data-pick-color="${c}" type="button" title="${c}"></button>
                     `).join('')}
-                    <button class="btn btn-ghost btn-sm" id="hl-copy-btn" type="button" style="margin-left:auto;padding:3px 7px">Kopieren</button>
-                    ${existingHl ? `<button class="btn btn-danger btn-sm" id="hl-del-btn" type="button" style="padding:3px 7px" title="Markierung löschen">✕</button>` : ''}
+                    <button class="btn btn-ghost btn-sm" id="hl-lookup-btn" type="button" style="margin-left:auto;padding:4px 8px" title="Im Buch & Wörterbuch nachschlagen">⌕</button>
+                    <button class="btn btn-ghost btn-sm" id="hl-copy-btn" type="button" style="padding:4px 8px">Kopieren</button>
+                    ${existingHl ? `<button class="btn btn-danger btn-sm" id="hl-del-btn" type="button" style="padding:4px 8px" title="Markierung löschen">🗑</button>` : ''}
+                    ${docked && !existingHl ? `<button class="btn btn-ghost btn-sm" id="hl-close-btn" type="button" style="padding:4px 8px" title="Schließen">✕</button>` : ''}
                 </div>
                 <div class="hl-note-row">
-                    <input class="input" id="hl-note-inp" placeholder="Kurze Notiz (optional)…" value="${esc(existingHl?.note || '')}" style="padding:6px 9px;font-size:13px">
-                    <button class="btn btn-primary btn-sm" id="hl-save-btn" type="button" style="padding:6px 10px">Speichern</button>
+                    <input class="input" id="hl-note-inp" placeholder="Kommentar / Notiz hinzufügen…" value="${esc(existingHl?.note || '')}" style="padding:6px 9px;font-size:${docked ? '16px' : '13px'}">
+                    <button class="btn btn-primary btn-sm" id="hl-save-btn" type="button" style="padding:6px 12px">Speichern</button>
                 </div>
             </div>
         `;
 
+        const popBox = slot.querySelector('#hl-popover-box');
+        popBox?.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+        popBox?.addEventListener('pointerdown', (e) => e.stopPropagation());
+        popBox?.addEventListener('click', (e) => e.stopPropagation());
+        if (!docked) {
+            positionHighlightPopover(popBox, rect, { preferAbove: true });
+        }
+
         const noteInp = slot.querySelector('#hl-note-inp');
-        const saveHighlight = async (colorToSave) => {
-            const note = noteInp.value.trim();
-            if (existingHl) {
-                await api(`/api/highlights/${existingHl.id}`, { method: 'PUT', body: { color: colorToSave, note } });
-                existingHl.color = colorToSave;
-                existingHl.note = note;
-            } else {
-                const res = await api(`/api/books/${bookId}/highlights`, {
-                    method: 'POST',
-                    body: { chapter_index: currentChapter, ...anchor, color: colorToSave, note },
-                });
-                highlights.push(res.highlight);
-                window.getSelection()?.removeAllRanges();
-            }
-            applyHighlightsToDom(contentEl, highlights.filter(h => h.chapter_index === currentChapter));
-            closeHighlightPopover();
-            toast(existingHl ? 'Markierung aktualisiert.' : 'Markierung gespeichert.');
-        };
+        if (openNoteDirectly) {
+            setTimeout(() => noteInp?.focus(), 40);
+        }
 
         slot.querySelector('#hl-copy-btn').onclick = () => {
-            navigator.clipboard.writeText(existingHl ? existingHl.quote_exact : anchor.quote_exact);
+            copyTextSafe(quoteText);
             toast('Zitat kopiert.');
             closeHighlightPopover();
         };
+        slot.querySelector('#hl-lookup-btn')?.addEventListener('click', () => {
+            closeHighlightPopover();
+            openLookupPopover({
+                slot: document.getElementById('r-extras-slot'),
+                word: quoteText,
+                bookLang: book.language || 'de',
+                apiPrefix,
+                currentChapter,
+                currentOffset: estimateCurrentCharOffset(),
+                onJump: async (hit) => {
+                    pushThumbAnchor();
+                    await loadChapter(hit.chapter_index, hit.offset);
+                },
+            });
+        });
+        slot.querySelector('#hl-close-btn')?.addEventListener('click', () => {
+            window.getSelection()?.removeAllRanges();
+            closeHighlightPopover();
+        });
 
         if (existingHl) {
             slot.querySelector('#hl-del-btn').onclick = async () => {
-                await api(`/api/highlights/${existingHl.id}`, { method: 'DELETE' });
-                highlights = highlights.filter(h => h.id !== existingHl.id);
-                applyHighlightsToDom(contentEl, highlights.filter(h => h.chapter_index === currentChapter));
-                closeHighlightPopover();
-                toast('Markierung entfernt.');
+                try {
+                    await api(`/api/highlights/${existingHl.id}`, { method: 'DELETE' });
+                    highlights = highlights.filter(h => h.id !== existingHl.id);
+                    applyVisibleHighlights();
+                    renderChapterCombTicks();
+                    closeHighlightPopover();
+                    if (drawerOpen) renderDrawer();
+                    toast('Markierung entfernt.');
+                } catch (err) {
+                    toast(err?.message || 'Markierung konnte nicht gelöscht werden.');
+                }
             };
         }
 
-        slot.querySelector('#hl-save-btn').onclick = () => saveHighlight(pickedColor);
+        slot.querySelector('#hl-save-btn').onclick = () => saveHighlight(pickedColor, noteInp.value);
         noteInp.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                saveHighlight(pickedColor);
+                saveHighlight(pickedColor, noteInp.value);
             }
         });
 
         slot.querySelectorAll('[data-pick-color]').forEach(btn => btn.addEventListener('click', () => {
             pickedColor = btn.dataset.pickColor;
             slot.querySelectorAll('[data-pick-color]').forEach(b => b.classList.toggle('active', b.dataset.pickColor === pickedColor));
-            // Bei leerem, unfokussiertem Notizfeld direkt 1-Klick-Speichern; sonst Farbe nur vorwählen
-            if (!noteInp.value.trim() && document.activeElement !== noteInp && !existingHl) {
-                saveHighlight(pickedColor);
+            if (!noteInp.value.trim() && document.activeElement !== noteInp && !existingHl && !openNoteDirectly) {
+                saveHighlight(pickedColor, '');
             }
         }));
     }
 
-    contentEl.addEventListener('mouseover', (e) => {
-        const mark = e.target.closest('mark.bookly-hl[data-has-note="1"]');
-        if (!mark) return;
-        const id = parseInt(mark.getAttribute('data-hl-id'), 10);
-        const hl = highlights.find(h => h.id === id);
-        if (hl && hl.note) {
-            showNoteTooltip(hl, mark.getBoundingClientRect());
+    function handleSelectionForHighlight() {
+        if (isShared || kindleSel) return;
+        const noteInp = document.getElementById('hl-note-inp');
+        if (noteInp && document.activeElement === noteInp) return;
+
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+            if (activeHlPopover && !activeHlPopover.existingHl) {
+                closeHighlightPopover();
+            }
+            return;
         }
-    });
-    contentEl.addEventListener('mouseout', (e) => {
-        const mark = e.target.closest('mark.bookly-hl[data-has-note="1"]');
-        if (!mark) return;
-        const related = e.relatedTarget?.closest?.('mark.bookly-hl[data-has-note="1"]');
-        if (!related || related.getAttribute('data-hl-id') !== mark.getAttribute('data-hl-id')) {
-            hideNoteTooltip();
+        const anchor = selectionToAnchor(contentEl, sel);
+        if (!anchor) return;
+
+        // Wenn die mobile Leiste bereits für eine neue Auswahl offen ist, Anchor & Vorschau live aktualisieren
+        if (activeHlPopover && !activeHlPopover.existingHl && isTouchLayout()) {
+            activeHlPopover.anchor = anchor;
+            const prev = document.getElementById('hl-quote-preview');
+            if (prev) prev.textContent = `„${anchor.quote_exact}“`;
+            return;
         }
-    });
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        openHighlightPopover(anchor, rect, null);
+    }
 
     contentEl.addEventListener('mouseup', () => {
         if (isShared) return;
-        setTimeout(() => {
-            const sel = window.getSelection();
-            if (!sel || sel.isCollapsed) return;
-            const anchor = selectionToAnchor(contentEl, sel);
-            if (!anchor) return;
-            const rect = sel.getRangeAt(0).getBoundingClientRect();
-            openHighlightPopover(anchor, rect, null);
-        }, 20);
+        setTimeout(handleSelectionForHighlight, 30);
     });
 
+    const onSelectionChange = () => {
+        if (isShared) return;
+        clearTimeout(selectionTimer);
+        selectionTimer = setTimeout(handleSelectionForHighlight, 220);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+
     contentEl.addEventListener('click', (e) => {
+        if (didSwipeRecently) return;
         const mark = e.target.closest('mark.bookly-hl');
         if (mark) {
             e.stopPropagation();
@@ -954,31 +2114,153 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
             if (hl) openHighlightPopover(null, mark.getBoundingClientRect(), hl);
             return;
         }
-        closeHighlightPopover();
-        // Sanfter Klick/Tap in die Buchmitte schaltet im Zen-Modus das Peek-HUD um (Smartphone/Tablet & Desktop)
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed) return;
+        closeHighlightPopover();
+        // Absatz-Fokus per Tap/Klick umschalten (#13)
+        if (prefs.focus_mode === 'paragraph') {
+            const pTarget = e.target.closest('p, blockquote, li');
+            if (pTarget && contentEl.contains(pTarget)) {
+                contentEl.querySelectorAll('.is-focused-p').forEach(n => n.classList.remove('is-focused-p'));
+                pTarget.classList.add('is-focused-p');
+            }
+        }
+        // Sanfter Klick/Tap in die Buchmitte schaltet im Zen-Modus das Peek-HUD um (Smartphone/Tablet & Desktop)
         if (!e.target.closest('a')) {
             if (settingsOpen) { settingsOpen = false; renderSettingsPopover(); return; }
+            if (ambientOpen) { ambientOpen = false; renderAmbientPopover(); return; }
             if (zenMode) {
                 setZenPeek(!zenPeek);
             }
         }
     });
 
+    async function toggleSilkBookmark(forceAdd = false) {
+        if (isShared || !chapterReady) return;
+        const curOff = estimateCurrentCharOffset();
+        const existing = bookmarks.find(b => b.chapter_index === currentChapter && Math.abs(b.char_offset - curOff) < 350);
+        if (existing && !forceAdd) {
+            await api(`/api/bookmarks/${existing.id}`, { method: 'DELETE' }).catch(() => {});
+            bookmarks = bookmarks.filter(b => b.id !== existing.id);
+            triggerHaptic(0);
+            updateFooterInfo();
+            toast('Seiden-Lesezeichen entfernt.');
+            return;
+        }
+        const { fullText } = collectTextNodes(contentEl);
+        const excerpt = fullText.slice(curOff, curOff + 110).replace(/\s+/g, ' ').trim();
+        const payload = {
+            chapter_index: currentChapter,
+            char_offset: curOff,
+            label: `Seite ${currentPage + 1}`,
+            excerpt,
+        };
+        try {
+            const res = await api(`/api/books/${bookId}/bookmarks`, { method: 'POST', body: payload });
+            if (res?.bookmark) bookmarks.push(res.bookmark);
+        } catch {
+            enqueueOfflineSync(`/api/books/${bookId}/bookmarks`, 'POST', payload).catch(() => {});
+            bookmarks.push({ id: Date.now(), ...payload });
+        }
+        triggerHaptic(1);
+        updateFooterInfo();
+        toast('Seiden-Lesezeichen gesetzt.');
+    }
+
     /* ---------- Events ---------- */
-    document.getElementById('r-back').onclick = () => { saveProgressNow(); navigate('#/'); };
-    document.getElementById('r-prev').onclick = prevPage;
-    document.getElementById('r-next').onclick = nextPage;
+    document.getElementById('r-back').onclick = async () => {
+        await saveProgressNow({ keepalive: false });
+        await sessionTracker.flush();
+        navigate('#/');
+    };
+    document.getElementById('r-jump-furthest')?.addEventListener('click', () => { pushThumbAnchor(); jumpToFurthest(); });
+    document.getElementById('r-prev').onclick = () => { if (!didSwipeRecently) prevPage(); };
+    document.getElementById('r-next').onclick = () => { if (!didSwipeRecently) nextPage(); };
     document.getElementById('r-scroll-prev').onclick = () => loadChapter(currentChapter - 1, 0);
     document.getElementById('r-scroll-next').onclick = () => loadChapter(currentChapter + 1, 0);
     document.getElementById('r-zen-btn').onclick = toggleZen;
     document.getElementById('r-zen-exit-pill').onclick = () => setZenState(false, true);
-    document.getElementById('r-settings-btn').onclick = () => { settingsOpen = !settingsOpen; renderSettingsPopover(); };
+    document.getElementById('r-settings-btn').onclick = () => {
+        ambientOpen = false; renderAmbientPopover();
+        settingsOpen = !settingsOpen; renderSettingsPopover();
+    };
+    document.getElementById('r-ambient-btn').onclick = () => {
+        settingsOpen = false; renderSettingsPopover();
+        ambientOpen = !ambientOpen; renderAmbientPopover();
+    };
     document.getElementById('r-drawer-btn').onclick = () => { drawerOpen = true; drawerTab = 'toc'; renderDrawer(); };
     document.getElementById('r-search-btn').onclick = () => { drawerOpen = true; drawerTab = 'search'; renderDrawer(); };
+    document.getElementById('r-silk-bookmark')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleSilkBookmark(false);
+    });
+    document.getElementById('r-page-info')?.addEventListener('click', () => {
+        const order = ['chapter_time', 'chapter_pages', 'book_pct'];
+        const nextIdx = (order.indexOf(prefs.footer_metric || 'chapter_time') + 1) % order.length;
+        prefs.footer_metric = order[nextIdx];
+        updateFooterInfo();
+        savePrefs();
+    });
 
-    // Vollbild-/Zen-Modus: Oberer Rand-Hover, Mausbewegungs-Pill & Fullscreen-Sync
+    // Interaktiver Daumen-Scrubber (#9)
+    const scrubberEl = document.getElementById('r-scrubber');
+    const scrubPreviewSlot = document.getElementById('r-scrubber-preview-slot');
+    if (scrubberEl && scrubPreviewSlot) {
+        let isScrubbing = false;
+        let scrubTarget = null;
+        const resolveScrubFraction = (clientX) => {
+            const rect = scrubberEl.getBoundingClientRect();
+            const frac = Math.max(0, Math.min(0.999, (clientX - rect.left) / Math.max(1, rect.width)));
+            const total = Math.max(1, manifest.total_chars || 1);
+            const targetChar = Math.round(total * frac);
+            let acc = 0;
+            for (let i = 0; i < chapters.length; i++) {
+                const len = chapters[i]?.char_count || 0;
+                if (acc + len >= targetChar || i === chapters.length - 1) {
+                    return { chapter_index: i, char_offset: Math.max(0, targetChar - acc), pct: Math.round(frac * 100), title: chapters[i]?.title || `Kapitel ${i + 1}` };
+                }
+                acc += len;
+            }
+            return { chapter_index: 0, char_offset: 0, pct: 0, title: chapters[0]?.title || 'Kapitel 1' };
+        };
+        const showScrubPreview = (t) => {
+            scrubPreviewSlot.innerHTML = `
+                <div class="scrubber-preview-card">
+                    <div class="scrubber-preview-title">${esc(t.title)} · ${t.pct} %</div>
+                    <div style="font-size:11.5px;color:var(--ink-muted)">Loslassen zum Springen (Daumen-Anker wird gemerkt)</div>
+                </div>
+            `;
+        };
+        scrubberEl.addEventListener('pointerdown', (e) => {
+            isScrubbing = true;
+            scrubberEl.setPointerCapture?.(e.pointerId);
+            scrubTarget = resolveScrubFraction(e.clientX);
+            showScrubPreview(scrubTarget);
+        });
+        scrubberEl.addEventListener('pointermove', (e) => {
+            if (!isScrubbing) return;
+            scrubTarget = resolveScrubFraction(e.clientX);
+            showScrubPreview(scrubTarget);
+        });
+        const finishScrub = async () => {
+            if (!isScrubbing) return;
+            isScrubbing = false;
+            scrubPreviewSlot.innerHTML = '';
+            if (!scrubTarget) return;
+            pushThumbAnchor();
+            if (scrubTarget.chapter_index !== currentChapter) {
+                await loadChapter(scrubTarget.chapter_index, scrubTarget.char_offset);
+            } else {
+                layoutPagination(scrubTarget.char_offset);
+                updateFooterInfo();
+                scheduleProgressSave();
+            }
+        };
+        scrubberEl.addEventListener('pointerup', finishScrub);
+        scrubberEl.addEventListener('pointercancel', () => { isScrubbing = false; scrubPreviewSlot.innerHTML = ''; });
+    }
+
+    // Vollbild-/Zen-Modus: Oberer Rand-Hover, Mausbewegungs-Pill (nur echte Maus!) & Fullscreen-Sync
     const zenSensor = document.getElementById('r-zen-sensor');
     const chromeTop = document.getElementById('r-chrome-top');
     zenSensor.addEventListener('mouseenter', () => { if (zenMode) setZenPeek(true); });
@@ -986,13 +2268,13 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     chromeTop.addEventListener('mouseleave', () => {
         if (zenMode && !settingsOpen && !drawerOpen) setZenPeek(false);
     });
-    const onMouseMove = () => {
-        if (zenMode) flashZenPill();
+    const onPointerMove = (e) => {
+        if (zenMode && e.pointerType === 'mouse') flashZenPill();
     };
-    shell.addEventListener('mousemove', onMouseMove, { passive: true });
+    shell.addEventListener('pointermove', onPointerMove, { passive: true });
 
     const onFullscreenChange = () => {
-        if (!document.fullscreenElement && zenMode) {
+        if (!document.fullscreenElement && zenMode && !window.BooklyAndroid) {
             setZenState(false, false);
         }
     };
@@ -1007,17 +2289,195 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     };
     window.addEventListener('keydown', onKeyDown);
 
-    // Touch-Swipe zum Blättern
+    const startKindleSelectionAt = (clientX, clientY, openMenuNow = false) => {
+        if (isShared) return false;
+        const vpRect = viewport.getBoundingClientRect();
+        const off = charOffsetFromPoint(contentEl, clientX, clientY, vpRect);
+        if (off === null) return false;
+        const { fullText } = collectTextNodes(contentEl);
+        const word = expandOffsetToWord(fullText, off);
+        if (word.end <= word.start) return false;
+
+        try { navigator.vibrate?.(16); } catch { /* silent */ }
+        kindleSel = { start: word.start, end: word.end, anchorStart: word.start, anchorEnd: word.end };
+        renderKindleSelectionOverlay();
+        if (openMenuNow) {
+            const anchor = anchorFromCharRange(contentEl, kindleSel.start, kindleSel.end);
+            const rect = getKindleSelectionBoundingRect();
+            if (anchor && rect) openHighlightPopover(anchor, rect, null);
+        }
+        return true;
+    };
+
+    const showKindleBarForCurrentSel = () => {
+        if (!kindleSel || kindleSel.end <= kindleSel.start) return;
+        const anchor = anchorFromCharRange(contentEl, kindleSel.start, kindleSel.end);
+        const rect = getKindleSelectionBoundingRect();
+        if (anchor && rect) {
+            openHighlightPopover(anchor, rect, null);
+        }
+    };
+
+    contentEl.addEventListener('contextmenu', (e) => {
+        if (!isTouchLayout()) return;
+        e.preventDefault();
+        clearTimeout(longPressTimer);
+        if (!kindleSel) {
+            startKindleSelectionAt(e.clientX, e.clientY, true);
+        } else {
+            showKindleBarForCurrentSel();
+        }
+    });
+
+    // Touch-Swipe, Linker Rand-Dimmer (#12) & Kindle Long-Press-Markierung auf der gesamten Stage
+    const stageEl = document.getElementById('r-stage');
+    const dimmerHud = document.getElementById('r-dimmer-hud');
     let touchStartX = 0;
-    const onTouchStart = (e) => { touchStartX = e.changedTouches[0].clientX; };
+    let touchStartY = 0;
+    let touchMulti = false;
+    let isEdgeDimming = false;
+    let edgeDimStartVal = 0;
+    let dimmerHudTimer = null;
+
+    const updateKindleSelectionAtPoint = (clientX, clientY, mode) => {
+        const vpRect = viewport.getBoundingClientRect();
+        const off = charOffsetFromPoint(contentEl, clientX, clientY, vpRect);
+        if (off === null) return;
+        const { fullText } = collectTextNodes(contentEl);
+        const word = expandOffsetToWord(fullText, off);
+        if (!kindleSel) return;
+
+        if (mode === 'drag-from-longpress') {
+            if (word.end >= kindleSel.anchorEnd) {
+                kindleSel.start = kindleSel.anchorStart;
+                kindleSel.end = word.end;
+            } else if (word.start <= kindleSel.anchorStart) {
+                kindleSel.start = word.start;
+                kindleSel.end = kindleSel.anchorEnd;
+            } else {
+                kindleSel.start = kindleSel.anchorStart;
+                kindleSel.end = kindleSel.anchorEnd;
+            }
+        } else if (mode === 'start') {
+            if (word.start < kindleSel.end) {
+                kindleSel.start = word.start;
+            } else {
+                kindleSel.start = kindleSel.end;
+                kindleSel.end = word.end;
+                draggingHandle = 'end';
+            }
+        } else if (mode === 'end') {
+            if (word.end > kindleSel.start) {
+                kindleSel.end = word.end;
+            } else {
+                kindleSel.end = kindleSel.start;
+                kindleSel.start = word.start;
+                draggingHandle = 'start';
+            }
+        }
+        renderKindleSelectionOverlay();
+    };
+
+    const onTouchStart = (e) => {
+        clearTimeout(longPressTimer);
+        touchMulti = e.touches.length > 1;
+        if (touchMulti) return;
+        const t = e.changedTouches[0];
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+        isEdgeDimming = t.clientX <= 28;
+        edgeDimStartVal = Number(prefs.dimmer_level) || 0;
+
+        if (!isShared && isTouchLayout() && e.target.closest('#r-viewport') && !e.target.closest('a')) {
+            const startX = t.clientX;
+            const startY = t.clientY;
+            longPressTimer = setTimeout(() => {
+                if (startKindleSelectionAt(startX, startY, false)) {
+                    isKindleDragging = true;
+                }
+            }, 320);
+        }
+    };
+
+    const onTouchMove = (e) => {
+        if (touchMulti) {
+            clearTimeout(longPressTimer);
+            return;
+        }
+        const t = e.changedTouches[0];
+        if (isEdgeDimming && Math.abs(t.clientY - touchStartY) > 12 && Math.abs(t.clientY - touchStartY) > Math.abs(t.clientX - touchStartX)) {
+            clearTimeout(longPressTimer);
+            e.preventDefault();
+            const delta = (t.clientY - touchStartY) / 360;
+            prefs.dimmer_level = Math.max(0, Math.min(0.65, Number((edgeDimStartVal + delta).toFixed(2))));
+            applyDimmer();
+            if (dimmerHud) {
+                dimmerHud.textContent = `☀ Helligkeit ${Math.round((1 - prefs.dimmer_level / 0.65) * 100)} %`;
+                dimmerHud.classList.add('visible');
+                clearTimeout(dimmerHudTimer);
+                dimmerHudTimer = setTimeout(() => dimmerHud.classList.remove('visible'), 900);
+            }
+            return;
+        }
+        if (draggingHandle) {
+            e.preventDefault();
+            updateKindleSelectionAtPoint(t.clientX, t.clientY - 22, draggingHandle);
+            return;
+        }
+        if (isKindleDragging) {
+            e.preventDefault();
+            updateKindleSelectionAtPoint(t.clientX, t.clientY - 12, 'drag-from-longpress');
+            return;
+        }
+        if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) > 20) {
+            clearTimeout(longPressTimer);
+        }
+    };
+
     const onTouchEnd = (e) => {
+        clearTimeout(longPressTimer);
+        if (isEdgeDimming) {
+            isEdgeDimming = false;
+            savePrefs();
+            return;
+        }
+        if (touchMulti) return;
+
+        if (isKindleDragging || draggingHandle) {
+            isKindleDragging = false;
+            draggingHandle = null;
+            didSwipeRecently = true;
+            setTimeout(() => { didSwipeRecently = false; }, 320);
+            showKindleBarForCurrentSel();
+            return;
+        }
+
+        if (kindleSel) return;
+
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) {
+            setTimeout(handleSelectionForHighlight, 60);
+            return;
+        }
         const dx = e.changedTouches[0].clientX - touchStartX;
-        if (Math.abs(dx) > 55) {
+        const dy = e.changedTouches[0].clientY - touchStartY;
+        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+            didSwipeRecently = true;
+            setTimeout(() => { didSwipeRecently = false; }, 320);
             if (dx < 0) nextPage(); else prevPage();
         }
     };
-    viewport.addEventListener('touchstart', onTouchStart, { passive: true });
-    viewport.addEventListener('touchend', onTouchEnd, { passive: true });
+    stageEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    stageEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    stageEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    stageEl.addEventListener('touchcancel', () => {
+        clearTimeout(longPressTimer);
+        if (isKindleDragging || draggingHandle) {
+            isKindleDragging = false;
+            draggingHandle = null;
+            showKindleBarForCurrentSel();
+        }
+    }, { passive: true });
 
     const onScroll = () => {
         if (prefs.reading_mode === 'scroll') {
@@ -1030,19 +2490,78 @@ export async function renderReader(container, bookId, { shareToken = null } = {}
     const onResize = () => layoutPagination(estimateCurrentCharOffset());
     window.addEventListener('resize', onResize);
 
+    // App-Design gewechselt (Knopf oder System): passendes Lese-Profil anwenden
+    const onThemeChange = () => {
+        applyTypography();
+        if (settingsOpen) renderSettingsPopover();
+    };
+    window.addEventListener('bookly:themechange', onThemeChange);
+
+    const onVisibilityChange = () => {
+        if (document.hidden) saveProgressNow({ keepalive: true });
+    };
+    const onPageHide = () => {
+        saveProgressNow({ keepalive: true });
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+
+    window.__booklyVolumeKey = (dir) => {
+        if (prefs.volume_keys_turn === false) return;
+        if (dir === 'next') nextPage();
+        else if (dir === 'prev') prevPage();
+    };
+    try { window.BooklyAndroid?.setVolumeKeyPaging?.(prefs.volume_keys_turn !== false); } catch { /* silent */ }
+    try { window.BooklyAndroid?.setAutoBrightness?.(prefs.auto_brightness !== false); } catch { /* silent */ }
+    resetWakeInactivity();
+
+    window.__booklyFlushProgress = (keepalive = true) => {
+        saveProgressNow({ keepalive: Boolean(keepalive) });
+        sessionTracker.flush();
+    };
+    window.__booklyReaderBack = () => {
+        const extras = document.getElementById('r-extras-slot');
+        if (extras && extras.innerHTML.trim() !== '') { extras.innerHTML = ''; return true; }
+        if (activeHlPopover) { closeHighlightPopover(); return true; }
+        if (ambientOpen) { ambientOpen = false; renderAmbientPopover(); return true; }
+        if (settingsOpen) { settingsOpen = false; renderSettingsPopover(); return true; }
+        if (drawerOpen) { drawerOpen = false; renderDrawer(); return true; }
+        return false;
+    };
+
     activeCleanup = () => {
+        if (chapterReady) {
+            saveProgressNow({ keepalive: true });
+            sessionTracker.flush();
+        }
+        isDestroyed = true;
+        cancelSleepTimer();
+        stopAmbient(250);
+        setScreenKeepAwake(false);
+        clearTimeout(wakeInactivityTimer);
+        clearTimeout(dimmerHudTimer);
         clearTimeout(saveTimer);
         clearTimeout(zenPillTimer);
+        clearTimeout(selectionTimer);
         cancelFlipAnimation();
         document.title = prevTitle;
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('resize', onResize);
+        window.removeEventListener('bookly:themechange', onThemeChange);
+        window.removeEventListener('pagehide', onPageHide);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         document.removeEventListener('fullscreenchange', onFullscreenChange);
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        document.removeEventListener('selectionchange', onSelectionChange);
+        window.__booklyFlushProgress = null;
+        window.__booklyReaderBack = null;
+        window.__booklyVolumeKey = null;
+        if (!window.BooklyAndroid && document.fullscreenElement) document.exitFullscreen().catch(() => {});
         try {
+            window.BooklyAndroid?.setVolumeKeyPaging?.(false);
+            window.BooklyAndroid?.setAutoBrightness?.(false);
             window.BooklyAndroid?.setImmersive?.(false);
-            const isDarkUi = document.documentElement.getAttribute('data-ui-theme') === 'dark';
-            window.BooklyAndroid?.setSystemBars?.(isDarkUi ? '#171614' : '#F5F1E8', isDarkUi);
+            const uiTheme = getEffectiveUiTheme();
+            window.BooklyAndroid?.setSystemBars?.(UI_BAR_COLORS[uiTheme], uiTheme === 'dark');
         } catch { /* silent */ }
     };
 
@@ -1055,7 +2574,7 @@ function renderPdfReader(container, book, prefs, { isShared = false, apiPrefix =
     const isAndroidApp = Boolean(window.BooklyAndroid?.openPdf);
     const absolutePdfUrl = new URL(pdfUrl, window.location.origin).href;
     container.innerHTML = `
-        <div class="reader-shell" data-reader-theme="${esc(prefs.reader_theme)}">
+        <div class="reader-shell" data-reader-theme="${esc(resolveReaderProfile(prefs).theme)}">
             <header class="reader-chrome-top">
                 <button class="reader-icon-btn" id="pdf-back">${state.user ? '← Bibliothek' : 'Anmelden'}</button>
                 <div class="reader-title-bar">
@@ -1100,7 +2619,12 @@ function renderPdfReader(container, book, prefs, { isShared = false, apiPrefix =
         await api(`/api/books/${book.id}/progress`, { method: 'PUT', body: { pdf_page: p, progress: 0.1 } });
         toast(`Seite ${p} gemerkt.`);
     });
+    const onThemeChange = () => {
+        container.querySelector('.reader-shell')?.setAttribute('data-reader-theme', resolveReaderProfile(prefs).theme);
+    };
+    window.addEventListener('bookly:themechange', onThemeChange);
     activeCleanup = () => {
+        window.removeEventListener('bookly:themechange', onThemeChange);
         document.title = prevTitle;
     };
 }

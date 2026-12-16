@@ -213,6 +213,8 @@ assertTrue(count($styleData['library_recommendations']) >= 1 && (int)$styleData[
 // 12. Ausblick-Funke (kommendes Kapitel)
 $mdLong = "---\ntitle: Zukunftsroman\nauthor: Test\n---\n\n# Kapitel 1\n\nDies ist der Anfang des Buches mit genügend Text.\n\n# Kapitel 2\n\nAls der Nebel über den alten Hafen zog, hörte Mara zum ersten Mal das leise Läuten der versunkenen Glocke. Niemand im Dorf wollte ihr glauben, doch sie wusste genau, was unter dem Wasser wartete.\n";
 $teaserBook = BookIngestService::ingestMarkdownText($aliceId, $mdLong);
+// Nur ein aktiv gelesenes Buch, sonst wählt der Funke gelegentlich zufällig ein anderes
+$pdo->prepare("UPDATE user_book_state SET status = 'finished', progress = 1 WHERE user_id = ?")->execute([$aliceId]);
 $pdo->prepare(
     'INSERT INTO user_book_state (user_id, book_id, status, chapter_index, char_offset, progress, max_chapter_index, max_char_offset, max_progress, last_read_at, updated_at)
      VALUES (?, ?, ?, 0, 10, 0.2, 0, 10, 0.2, ?, ?)'

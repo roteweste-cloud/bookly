@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'reader',       -- admin | reader
     status TEXT NOT NULL DEFAULT 'active',     -- active | pending | disabled
     can_upload INTEGER NOT NULL DEFAULT 1,
+    upload_requested_at TEXT,
+    upload_request_note TEXT NOT NULL DEFAULT '',
     preferences_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     last_login_at TEXT
@@ -56,7 +58,7 @@ CREATE TABLE IF NOT EXISTS books (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     uuid TEXT NOT NULL UNIQUE,
     owner_id INTEGER NOT NULL,
-    format TEXT NOT NULL,                      -- md | mdzip | epub | pdf
+    format TEXT NOT NULL,                      -- md | mdzip | epub | pdf | kindle
     title TEXT NOT NULL,
     subtitle TEXT NOT NULL DEFAULT '',
     author TEXT NOT NULL DEFAULT '',
@@ -68,6 +70,8 @@ CREATE TABLE IF NOT EXISTS books (
     published_year TEXT NOT NULL DEFAULT '',
     isbn TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
+    external_asin TEXT NOT NULL DEFAULT '',
+    external_url TEXT NOT NULL DEFAULT '',
     visibility TEXT NOT NULL DEFAULT 'private', -- private | selected | all
     share_token TEXT,
     cover_type TEXT NOT NULL DEFAULT 'auto',    -- auto | file
@@ -223,3 +227,33 @@ CREATE TABLE IF NOT EXISTS kindle_sends (
 
 CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_book ON kindle_sends(user_id, book_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_rate ON kindle_sends(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reading_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    description TEXT NOT NULL DEFAULT '',
+    created_by INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reading_group_members (
+    group_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, user_id),
+    FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_group_shares (
+    book_id INTEGER NOT NULL,
+    group_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (book_id, group_id),
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+    FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_rgm_user ON reading_group_members(user_id);
+CREATE INDEX IF NOT EXISTS idx_bgs_group ON book_group_shares(group_id);

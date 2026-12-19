@@ -137,6 +137,46 @@ export async function renderReader(container, bookId, { shareToken = null, start
         return;
     }
 
+    // Kindle-Katalog-Modus (externes Buch ohne lokale Datei)
+    if (book.format === 'kindle') {
+        const kindleUrl = book.external_url || (book.external_asin ? `https://read.amazon.de/?asin=${encodeURIComponent(book.external_asin)}` : '');
+        container.innerHTML = `
+            <div class="auth-shell">
+                <div class="auth-card" style="max-width:560px">
+                    <div style="display:flex;gap:20px;align-items:flex-start;margin-bottom:18px;flex-wrap:wrap">
+                        <div class="book-3d" style="width:110px;flex-shrink:0">
+                            <div class="book-cover-frame"><img src="${esc(book.cover_url)}" alt="${esc(book.title)}"></div>
+                        </div>
+                        <div style="flex:1;min-width:200px">
+                            <div class="hero-eyebrow" style="margin-bottom:6px">Kindle-Katalog</div>
+                            <h1 class="auth-brand-title" style="margin:0 0 6px;text-align:left">${esc(book.title)}</h1>
+                            <p style="margin:0 0 12px;color:var(--ink-muted);font-size:14px">${esc(book.author || 'Unbekannter Autor')}</p>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap">
+                                ${kindleUrl ? `<a class="btn btn-primary btn-sm" href="${esc(kindleUrl)}" target="_blank" rel="noopener">Im Kindle öffnen ↗</a>` : ''}
+                                <a class="btn btn-sm" href="#/">← Zur Bibliothek</a>
+                            </div>
+                        </div>
+                    </div>
+                    ${highlights.length > 0 ? `
+                        <div style="border-top:1px solid var(--border);padding-top:14px;margin-top:6px">
+                            <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:var(--ink-muted);margin-bottom:10px">Deine Markierungen (${highlights.length})</div>
+                            <div style="display:flex;flex-direction:column;gap:10px;max-height:300px;overflow:auto">
+                                ${highlights.map(h => `
+                                    <blockquote style="margin:0;padding:10px 12px;border-left:3px solid var(--accent);background:var(--bg-subtle);border-radius:0 8px 8px 0;font-size:13.5px">
+                                        „${esc(h.quote_exact)}“
+                                        ${h.note ? `<div style="margin-top:6px;font-size:12px;color:var(--ink-muted)">Notiz: ${esc(h.note)}</div>` : ''}
+                                    </blockquote>
+                                `).join('')}
+                            </div>
+                        </div>
+                    ` : '<p style="font-size:13px;color:var(--ink-muted);margin:0">Dieses Buch ist als Kindle-Katalog-Eintrag verknüpft und wird im Amazon Kindle Cloud Reader oder deiner Kindle-App gelesen.</p>'}
+                </div>
+            </div>
+        `;
+        activeCleanup = () => { document.title = prevTitle; };
+        return;
+    }
+
     const chapters = manifest.chapters || [];
     const localProgressKey = (!isShared && state.user) ? `bookly_progress_u${state.user.id}_b${bookId}` : null;
     if (localProgressKey) {

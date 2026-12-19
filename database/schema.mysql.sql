@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     role VARCHAR(20) NOT NULL DEFAULT 'reader',
     status VARCHAR(20) NOT NULL DEFAULT 'active',
     can_upload TINYINT(1) NOT NULL DEFAULT 1,
+    upload_requested_at DATETIME NULL,
+    upload_request_note VARCHAR(300) NOT NULL DEFAULT '',
     preferences_json TEXT NOT NULL,
     created_at DATETIME NOT NULL,
     last_login_at DATETIME NULL
@@ -70,6 +72,8 @@ CREATE TABLE IF NOT EXISTS books (
     published_year VARCHAR(16) NOT NULL DEFAULT '',
     isbn VARCHAR(32) NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL,
+    external_asin VARCHAR(32) NOT NULL DEFAULT '',
+    external_url VARCHAR(500) NOT NULL DEFAULT '',
     visibility VARCHAR(20) NOT NULL DEFAULT 'private',
     share_token VARCHAR(64) NULL UNIQUE,
     cover_type VARCHAR(16) NOT NULL DEFAULT 'auto',
@@ -217,4 +221,33 @@ CREATE TABLE IF NOT EXISTS kindle_sends (
     INDEX idx_kindle_sends_user_rate (user_id, created_at),
     CONSTRAINT fk_ks_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT fk_ks_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS reading_groups (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL UNIQUE,
+    description VARCHAR(255) NOT NULL DEFAULT '',
+    created_by INT NOT NULL,
+    created_at DATETIME NOT NULL,
+    CONSTRAINT fk_rg_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS reading_group_members (
+    group_id INT NOT NULL,
+    user_id INT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (group_id, user_id),
+    INDEX idx_rgm_user (user_id),
+    CONSTRAINT fk_rgm_group FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE,
+    CONSTRAINT fk_rgm_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS book_group_shares (
+    book_id INT NOT NULL,
+    group_id INT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (book_id, group_id),
+    INDEX idx_bgs_group (group_id),
+    CONSTRAINT fk_bgs_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+    CONSTRAINT fk_bgs_group FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

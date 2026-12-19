@@ -7,7 +7,9 @@ use Bookly\Auth;
 use Bookly\Bootstrap;
 use Bookly\Database;
 use Bookly\Http;
+use Bookly\Services\BookIngestService;
 use Bookly\Services\EpubBuilder;
+use Bookly\Services\KindleClippingsParser;
 use Bookly\Services\MailService;
 
 final class KindleController
@@ -83,6 +85,9 @@ final class KindleController
     {
         $user = Auth::requireUser();
         $book = BookController::findAuthorizedBook($bookId, $user);
+        if (($book['format'] ?? '') === 'kindle') {
+            Http::error('Kindle-Katalog-Einträge enthalten keine Datei zum Versenden.', 422);
+        }
 
         if (!MailService::isEnabled()) {
             Http::error('Der E-Mail-Versand ist noch nicht eingerichtet. Bitte den Administrator bitten, ihn unter „Verwaltung“ zu aktivieren – oder lade das Kindle-EPUB herunter.', 503);
@@ -168,6 +173,9 @@ final class KindleController
     {
         $user = Auth::requireUser();
         $book = BookController::findAuthorizedBook($bookId, $user);
+        if ($book['format'] === 'kindle') {
+            Http::error('Kindle-Katalog-Einträge enthalten keine EPUB-Datei zum Export.', 422);
+        }
         if ($book['format'] === 'pdf') {
             Http::error('PDF-Bücher können nicht in EPUB umgewandelt werden – nutze „Original laden“.', 422);
         }
@@ -198,6 +206,210 @@ final class KindleController
         );
         $stmt->execute([$user['id'], $bookId]);
         Http::json(['history' => $stmt->fetchAll()]);
+    }
+
+    /**
+     * POST /api/kindle/clippings/preview – Parst My Clippings.txt und zeigt Vorschau inkl. Matching.
+     */
+    public static function previewClippings(): never
+    {
+        $user = Auth::requireUser();
+        $raw = '';
+        if (!empty($_FILES['file']) && is_uploaded_file($_FILES['file']['tmp_name'])) {
+            if ((int)$_FILES['file']['size'] > 10 * 1024 * 1024) {
+                Http::error('Die Clippings-Datei ist zu groß (max. 10 MB).', 413);
+            }
+            $raw = (string)file_get_contents($_FILES['file']['tmp_name']);
+        } else {
+            $body = Http::jsonBody();
+            $raw = (string)($body['content'] ?? '');
+        }
+
+        if (trim($raw) === '') {
+            Http::error('Bitte eine gültige „My Clippings.txt“-Datei auswählen.', 422);
+        }
+
+        $parsed = KindleClippingsParser::parse($raw);
+        if ($parsed === []) {
+            Http::error('In dieser Datei wurden keine Kindle-Markierungen gefunden.', 422);
+        }
+
+        // Zugängliche Bücher des Nutzers zum Matching laden
+        $pdo = Database::pdo();
+        $accSql = Auth::accessibleBooksSql('b', ':adm', ':u1', ':u2', ':u3');
+        $bStmt = $pdo->prepare("SELECT b.id, b.title, b.author FROM books b WHERE {$accSql}");
+        $bStmt->execute([
+            ':adm' => $user['role'] === 'admin' ? 1 : 0,
+            ':u1' => $user['id'],
+            ':u2' => $user['id'],
+            ':u3' => $user['id'],
+        ]);
+        $existingBooks = $bStmt->fetchAll();
+
+        $byKey = [];
+        $byTitle = [];
+        foreach ($existingBooks as $eb) {
+            $tk = KindleClippingsParser::normalizeKey((string)$eb['title']);
+            $ak = KindleClippingsParser::normalizeKey((string)$eb['author']);
+            $byKey["{$tk}|{$ak}"] = $eb;
+            if ($tk !== '' && !isset($byTitle[$tk])) {
+                $byTitle[$tk] = $eb;
+            }
+        }
+
+        $items = [];
+        foreach ($parsed as $p) {
+            $tk = KindleClippingsParser::normalizeKey($p['title']);
+            $ak = KindleClippingsParser::normalizeKey($p['author']);
+            $matched = $byKey["{$tk}|{$ak}"] ?? ($byTitle[$tk] ?? null);
+
+            $existingQuotes = [];
+            if ($matched) {
+                $qStmt = $pdo->prepare('SELECT quote_exact FROM highlights WHERE user_id = ? AND book_id = ?');
+                $qStmt->execute([$user['id'], (int)$matched['id']]);
+                foreach ($qStmt->fetchAll(\PDO::FETCH_COLUMN) as $q) {
+                    $existingQuotes[mb_strtolower(trim((string)$q))] = true;
+                }
+            }
+
+            $newCount = 0;
+            foreach ($p['highlights'] as $hl) {
+                if (!isset($existingQuotes[mb_strtolower(trim($hl['quote']))])) {
+                    $newCount++;
+                }
+            }
+
+            $items[] = [
+                'key' => $p['key'],
+                'title' => $p['title'],
+                'author' => $p['author'],
+                'matched_book_id' => $matched ? (int)$matched['id'] : null,
+                'matched_book_title' => $matched ? (string)$matched['title'] : null,
+                'total_highlights' => count($p['highlights']),
+                'new_highlights' => $newCount,
+                'highlights' => $p['highlights'],
+            ];
+        }
+
+        Http::json([
+            'ok' => true,
+            'can_create_books' => $user['role'] === 'admin' || $user['can_upload'],
+            'books' => $items,
+        ]);
+    }
+
+    /**
+     * POST /api/kindle/clippings/import – Importiert ausgewählte Bücher & Markierungen aus My Clippings.txt.
+     */
+    public static function importClippings(): never
+    {
+        $user = Auth::requireUser();
+        $body = Http::jsonBody();
+        $items = $body['books'] ?? null;
+        if (!is_array($items) || $items === []) {
+            Http::error('Keine Bücher zum Import ausgewählt.', 422);
+        }
+
+        $visibility = (string)($body['visibility'] ?? 'private');
+        if (!in_array($visibility, ['private', 'selected', 'all'], true)) {
+            $visibility = 'private';
+        }
+        $canCreate = $user['role'] === 'admin' || $user['can_upload'];
+        $pdo = Database::pdo();
+        $now = Bootstrap::now();
+
+        $createdBooks = 0;
+        $importedHighlights = 0;
+        $skippedDuplicates = 0;
+
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $bookId = isset($item['matched_book_id']) && (int)$item['matched_book_id'] > 0
+                ? (int)$item['matched_book_id']
+                : 0;
+
+            if ($bookId > 0) {
+                BookController::findAuthorizedBook($bookId, $user);
+            } else {
+                if (!$canCreate) {
+                    continue;
+                }
+                $title = trim((string)($item['title'] ?? ''));
+                if ($title === '') {
+                    continue;
+                }
+                $created = BookIngestService::createKindleCatalogBook($user['id'], [
+                    'title' => $title,
+                    'author' => trim((string)($item['author'] ?? '')),
+                    'visibility' => $visibility,
+                    'tags' => is_array($item['tags'] ?? null) ? $item['tags'] : [],
+                ]);
+                $bookId = (int)$created['id'];
+                $createdBooks++;
+            }
+
+            $qStmt = $pdo->prepare('SELECT quote_exact FROM highlights WHERE user_id = ? AND book_id = ?');
+            $qStmt->execute([$user['id'], $bookId]);
+            $existingQuotes = [];
+            foreach ($qStmt->fetchAll(\PDO::FETCH_COLUMN) as $q) {
+                $existingQuotes[mb_strtolower(trim((string)$q))] = true;
+            }
+
+            $ins = $pdo->prepare(
+                'INSERT INTO highlights (uuid, user_id, book_id, chapter_index, start_offset, end_offset, quote_exact, quote_prefix, quote_suffix, color, note, created_at, updated_at)
+                 VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)'
+            );
+
+            foreach ((array)($item['highlights'] ?? []) as $hl) {
+                if (!is_array($hl)) {
+                    continue;
+                }
+                $quote = trim((string)($hl['quote'] ?? ''));
+                if ($quote === '') {
+                    continue;
+                }
+                $qKey = mb_strtolower($quote);
+                if (isset($existingQuotes[$qKey])) {
+                    $skippedDuplicates++;
+                    continue;
+                }
+                $existingQuotes[$qKey] = true;
+                $noteParts = [];
+                if (!empty($hl['note'])) {
+                    $noteParts[] = trim((string)$hl['note']);
+                }
+                $locMeta = [];
+                if (!empty($hl['page'])) {
+                    $locMeta[] = 'S. ' . $hl['page'];
+                }
+                if (!empty($hl['location'])) {
+                    $locMeta[] = 'Pos. ' . $hl['location'];
+                }
+                $suffix = $locMeta !== [] ? ('Kindle (' . implode(', ', $locMeta) . ')') : 'Kindle';
+                $ins->execute([
+                    Bootstrap::uuid(),
+                    $user['id'],
+                    $bookId,
+                    $quote,
+                    '',
+                    $suffix,
+                    'sand',
+                    implode("\n", $noteParts),
+                    $now,
+                    $now,
+                ]);
+                $importedHighlights++;
+            }
+        }
+
+        Http::json([
+            'ok' => true,
+            'created_books' => $createdBooks,
+            'imported_highlights' => $importedHighlights,
+            'skipped_duplicates' => $skippedDuplicates,
+        ], 201);
     }
 
     // ------------------------------------------------------------ intern

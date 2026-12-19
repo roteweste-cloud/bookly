@@ -12,7 +12,7 @@ use RuntimeException;
  */
 final class BookIngestService
 {
-    public static function ingestFile(int $ownerId, string $tmpPath, string $originalFilename): array
+    public static function ingestFile(int $ownerId, string $tmpPath, string $originalFilename, array $options = []): array
     {
         $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
         if (!in_array($ext, ['md', 'markdown', 'txt', 'epub', 'zip', 'pdf'], true)) {
@@ -70,11 +70,12 @@ final class BookIngestService
             $originalFilename,
             strlen($bytes),
             hash('sha256', $bytes),
-            $parsed
+            $parsed,
+            $options
         );
     }
 
-    public static function ingestMarkdownText(int $ownerId, string $markdown, string $fallbackTitle = 'Neuer Text'): array
+    public static function ingestMarkdownText(int $ownerId, string $markdown, string $fallbackTitle = 'Neuer Text', array $options = []): array
     {
         if (trim($markdown) === '') {
             throw new RuntimeException('Der Markdown-Text darf nicht leer sein.');
@@ -95,8 +96,114 @@ final class BookIngestService
             preg_replace('/[^\w\-]+/u', '_', $fallbackTitle) . '.md',
             strlen($markdown),
             hash('sha256', $markdown),
-            $parsed
+            $parsed,
+            $options
         );
+    }
+
+    /**
+     * Erstellt einen Kindle-/Katalog-Eintrag ohne Datei-Upload (legal für DRM-geschützte Kindle-Bücher).
+     * @param array<string, mixed> $data
+     */
+    public static function createKindleCatalogBook(int $ownerId, array $data): array
+    {
+        $title = trim((string)($data['title'] ?? ''));
+        if ($title === '') {
+            throw new RuntimeException('Bitte einen Buchtitel eingeben.');
+        }
+
+        $rawAsin = trim((string)($data['external_asin'] ?? $data['asin'] ?? ''));
+        $rawUrl = trim((string)($data['external_url'] ?? ''));
+
+        $asin = self::extractAsin($rawAsin !== '' ? $rawAsin : $rawUrl);
+        $externalUrl = self::sanitizeExternalUrl($rawUrl);
+        if ($externalUrl === '' && $asin !== '') {
+            $externalUrl = 'https://read.amazon.de/?asin=' . rawurlencode($asin);
+        }
+
+        $uuid = Bootstrap::uuid();
+        $coverData = null;
+        $coverUrl = trim((string)($data['cover_url'] ?? ''));
+
+        $rawTags = is_array($data['tags'] ?? null) ? $data['tags'] : [];
+        $parsed = [
+            'meta' => [
+                'title' => $title,
+                'subtitle' => trim((string)($data['subtitle'] ?? '')),
+                'author' => trim((string)($data['author'] ?? '')),
+                'description' => trim((string)($data['description'] ?? '')),
+                'language' => trim((string)($data['language'] ?? 'de')) ?: 'de',
+                'series_name' => trim((string)($data['series_name'] ?? '')),
+                'series_index' => isset($data['series_index']) && $data['series_index'] !== '' && is_numeric($data['series_index'])
+                    ? (float)$data['series_index'] : null,
+                'publisher' => trim((string)($data['publisher'] ?? '')),
+                'published_year' => trim((string)($data['published_year'] ?? '')),
+                'isbn' => trim((string)($data['isbn'] ?? '')),
+                'tags' => $rawTags,
+            ],
+            'cover_data' => $coverData,
+            'chapters' => [],
+            'assets' => [],
+        ];
+
+        $book = self::persistNewBook(
+            $ownerId,
+            $uuid,
+            '',
+            'kindle',
+            '',
+            0,
+            '',
+            $parsed,
+            [
+                'visibility' => (string)($data['visibility'] ?? 'private'),
+                'external_asin' => $asin,
+                'external_url' => $externalUrl,
+            ]
+        );
+
+        if ($coverUrl !== '') {
+            try {
+                $rel = ImageService::saveCoverFromUrl($uuid, $coverUrl);
+                Database::pdo()->prepare("UPDATE books SET cover_type = 'file', cover_path = ?, updated_at = ? WHERE id = ?")
+                    ->execute([$rel, Bootstrap::now(), (int)$book['id']]);
+                $book['cover_type'] = 'file';
+                $book['cover_path'] = $rel;
+            } catch (\Throwable) {
+                // Auto-Cover bleibt als Fallback erhalten
+            }
+        }
+
+        return $book;
+    }
+
+    public static function extractAsin(string $input): string
+    {
+        $s = trim($input);
+        if ($s === '') {
+            return '';
+        }
+        // Direktes ASIN (10 alphanumerische Zeichen, meist B0... oder ISBN-10)
+        if (preg_match('/^[A-Z0-9]{10}$/i', $s)) {
+            return strtoupper($s);
+        }
+        // Aus Amazon- oder Kindle-URLs extrahieren (/dp/B0..., /gp/product/B0..., ?asin=B0...)
+        if (preg_match('/(?:\/dp\/|\/gp\/product\/|[?&]asin=)([A-Z0-9]{10})/i', $s, $m)) {
+            return strtoupper($m[1]);
+        }
+        return '';
+    }
+
+    public static function sanitizeExternalUrl(string $url): string
+    {
+        $url = trim($url);
+        if ($url === '') {
+            return '';
+        }
+        if (preg_match('/^(https?:\/\/|kindle:\/\/)/i', $url)) {
+            return mb_substr($url, 0, 500);
+        }
+        return '';
     }
 
     /**
@@ -187,7 +294,8 @@ final class BookIngestService
         string $originalFilename,
         int $fileSize,
         string $contentHash,
-        array $parsed
+        array $parsed,
+        array $options = []
     ): array {
         $meta = $parsed['meta'];
         $title = trim((string)($meta['title'] ?? '')) ?: 'Unbenanntes Buch';
@@ -207,22 +315,31 @@ final class BookIngestService
             }
         }
 
+        $visibility = (string)($options['visibility'] ?? 'private');
+        if (!in_array($visibility, ['private', 'selected', 'all'], true)) {
+            $visibility = 'private';
+        }
+        $externalAsin = mb_substr(trim((string)($options['external_asin'] ?? '')), 0, 32);
+        $externalUrl = self::sanitizeExternalUrl((string)($options['external_url'] ?? ''));
+
+        $rawTags = (array)($meta['tags'] ?? []);
+        if (isset($options['tags']) && is_array($options['tags'])) {
+            $rawTags = array_merge($rawTags, $options['tags']);
+        }
+        $tags = TagService::normalizeTags($rawTags);
+
         $now = Bootstrap::now();
         $pdo = Database::pdo();
         $stmt = $pdo->prepare(
             'INSERT INTO books (
                 uuid, owner_id, format, title, subtitle, author, description, language,
                 series_name, series_index, publisher, published_year, isbn, tags_json,
+                external_asin, external_url,
                 visibility, cover_type, cover_path, cover_preset, cover_color,
                 chapter_count, word_count, char_count, file_size, original_filename, content_hash,
                 created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)'
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)'
         );
-
-        $tags = array_values(array_filter(array_map(
-            static fn($t): string => mb_substr(trim((string)$t), 0, 40),
-            (array)($meta['tags'] ?? [])
-        )));
 
         $stmt->execute([
             $uuid,
@@ -239,7 +356,9 @@ final class BookIngestService
             mb_substr(trim((string)($meta['published_year'] ?? '')), 0, 16),
             mb_substr(trim((string)($meta['isbn'] ?? '')), 0, 32),
             json_encode(array_slice($tags, 0, 12), JSON_UNESCAPED_UNICODE),
-            'private',
+            $externalAsin,
+            $externalUrl,
+            $visibility,
             $coverType,
             $coverPath,
             $coverPreset,
@@ -253,7 +372,7 @@ final class BookIngestService
 
         $bookId = (int)$pdo->lastInsertId();
 
-        if ($format !== 'pdf') {
+        if (!in_array($format, ['pdf', 'kindle'], true) && $bookDir !== '') {
             $stats = self::writeChaptersAndAssets($bookDir, $bookId, $parsed['chapters'], $parsed['assets']);
             $pdo->prepare('UPDATE books SET chapter_count = ?, word_count = ?, char_count = ? WHERE id = ?')
                 ->execute([$stats['chapter_count'], $stats['word_count'], $stats['char_count'], $bookId]);

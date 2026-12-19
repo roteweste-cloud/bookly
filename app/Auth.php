@@ -53,7 +53,8 @@ final class Auth
         }
 
         $stmt = Database::pdo()->prepare(
-            'SELECT id, username, email, display_name, role, status, can_upload, preferences_json, created_at, last_login_at
+            'SELECT id, username, email, display_name, role, status, can_upload,
+                    upload_requested_at, upload_request_note, preferences_json, created_at, last_login_at
              FROM users WHERE id = ?'
         );
         $stmt->execute([(int)$userId]);
@@ -66,6 +67,8 @@ final class Auth
 
         $user['id'] = (int)$user['id'];
         $user['can_upload'] = (int)$user['can_upload'] === 1;
+        $user['upload_requested_at'] = $user['upload_requested_at'] ?: null;
+        $user['upload_request_note'] = (string)($user['upload_request_note'] ?? '');
         $user['preferences'] = json_decode((string)$user['preferences_json'], true) ?: [];
         unset($user['preferences_json']);
 
@@ -170,13 +173,39 @@ final class Auth
             return true;
         }
         if (($book['visibility'] ?? 'private') === 'selected') {
-            $stmt = Database::pdo()->prepare(
-                'SELECT 1 FROM book_shares WHERE book_id = ? AND user_id = ?'
+            $pdo = Database::pdo();
+            $stmt = $pdo->prepare(
+                'SELECT 1 FROM book_shares WHERE book_id = ? AND user_id = ?
+                 UNION ALL
+                 SELECT 1 FROM book_group_shares bgs
+                 JOIN reading_group_members rgm ON rgm.group_id = bgs.group_id
+                 WHERE bgs.book_id = ? AND rgm.user_id = ?
+                 LIMIT 1'
             );
-            $stmt->execute([(int)$book['id'], (int)$user['id']]);
+            $stmt->execute([(int)$book['id'], (int)$user['id'], (int)$book['id'], (int)$user['id']]);
             return (bool)$stmt->fetchColumn();
         }
         return false;
+    }
+
+    /**
+     * Erzeugt die SQL-WHERE-Bedingung für alle einem Nutzer zugänglichen Bücher (inkl. Lesekreise).
+     */
+    public static function accessibleBooksSql(string $alias, string $pAdmin, string $pUidOwner, string $pUidDirect, string $pUidGroup): string
+    {
+        return "(
+            {$pAdmin} = 1
+            OR {$alias}.owner_id = {$pUidOwner}
+            OR {$alias}.visibility = 'all'
+            OR ({$alias}.visibility = 'selected' AND (
+                EXISTS (SELECT 1 FROM book_shares bs WHERE bs.book_id = {$alias}.id AND bs.user_id = {$pUidDirect})
+                OR EXISTS (
+                    SELECT 1 FROM book_group_shares bgs
+                    JOIN reading_group_members rgm ON rgm.group_id = bgs.group_id
+                    WHERE bgs.book_id = {$alias}.id AND rgm.user_id = {$pUidGroup}
+                )
+            ))
+        )";
     }
 
     public static function canEditBook(array $user, array $book): bool

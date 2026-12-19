@@ -49,8 +49,14 @@ if (str_starts_with($path, '/api/')) {
         if (preg_match('#^/api/auth/invite/([a-f0-9]{16,128})$#', $path, $m) && $method === 'GET') {
             AuthController::checkInvite($m[1]);
         }
+        if ($path === '/api/auth/register' && $method === 'POST') {
+            AuthController::register();
+        }
         if ($path === '/api/auth/request-access' && $method === 'POST') {
             AuthController::requestAccess();
+        }
+        if ($path === '/api/user/request-upload' && $method === 'POST') {
+            AuthController::requestUploadPermission();
         }
         if ($path === '/api/user/preferences' && ($method === 'PUT' || $method === 'POST')) {
             AuthController::updatePreferences();
@@ -84,6 +90,18 @@ if (str_starts_with($path, '/api/')) {
         if (preg_match('#^/api/admin/invitations/(\d+)$#', $path, $m) && $method === 'DELETE') {
             AdminController::deleteInvitation((int)$m[1]);
         }
+        if ($path === '/api/admin/groups' && $method === 'POST') {
+            AdminController::createGroup();
+        }
+        if (preg_match('#^/api/admin/groups/(\d+)$#', $path, $m) && ($method === 'PUT' || $method === 'PATCH')) {
+            AdminController::updateGroup((int)$m[1]);
+        }
+        if (preg_match('#^/api/admin/groups/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            AdminController::deleteGroup((int)$m[1]);
+        }
+        if ($path === '/api/admin/tags/rename' && $method === 'POST') {
+            BookController::renameTag();
+        }
 
         if ($path === '/api/admin/mail' && ($method === 'PUT' || $method === 'POST')) {
             AdminController::updateMailSettings();
@@ -98,6 +116,12 @@ if (str_starts_with($path, '/api/')) {
         }
         if ($path === '/api/kindle/devices' && ($method === 'PUT' || $method === 'POST')) {
             KindleController::saveDevices();
+        }
+        if ($path === '/api/kindle/clippings/preview' && $method === 'POST') {
+            KindleController::previewClippings();
+        }
+        if ($path === '/api/kindle/clippings/import' && $method === 'POST') {
+            KindleController::importClippings();
         }
         if (preg_match('#^/api/books/(\d+)/export/epub$#', $path, $m) && $method === 'GET') {
             KindleController::exportEpub((int)$m[1]);
@@ -118,6 +142,15 @@ if (str_starts_with($path, '/api/')) {
         }
         if ($path === '/api/books/paste' && $method === 'POST') {
             BookController::createFromMarkdown();
+        }
+        if ($path === '/api/books/kindle' && $method === 'POST') {
+            BookController::createKindle();
+        }
+        if ($path === '/api/tags' && $method === 'GET') {
+            BookController::listTags();
+        }
+        if ($path === '/api/books/auto-categorize' && $method === 'POST') {
+            BookController::autoCategorize();
         }
         if (preg_match('#^/api/books/(\d+)$#', $path, $m)) {
             $bookId = (int)$m[1];

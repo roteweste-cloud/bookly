@@ -16,17 +16,31 @@ final class AdminController
         $pdo = Database::pdo();
 
         $users = $pdo->query(
-            'SELECT u.id, u.username, u.email, u.display_name, u.role, u.status, u.can_upload,
+            "SELECT u.id, u.username, u.email, u.display_name, u.role, u.status, u.can_upload,
+                    u.upload_requested_at, u.upload_request_note,
                     u.created_at, u.last_login_at,
                     (SELECT COUNT(*) FROM books b WHERE b.owner_id = u.id) AS book_count
              FROM users u
-             ORDER BY CASE u.status WHEN \'pending\' THEN 0 WHEN \'active\' THEN 1 ELSE 2 END, u.created_at DESC'
+             ORDER BY
+                CASE
+                    WHEN u.status = 'pending' THEN 0
+                    WHEN u.status = 'active' AND u.can_upload = 0 AND u.upload_requested_at IS NOT NULL THEN 1
+                    WHEN u.status = 'active' THEN 2
+                    ELSE 3
+                END,
+                u.created_at DESC"
         )->fetchAll();
 
+        $pendingApprovals = 0;
         foreach ($users as &$u) {
             $u['id'] = (int)$u['id'];
             $u['can_upload'] = (int)$u['can_upload'] === 1;
+            $u['upload_requested_at'] = $u['upload_requested_at'] ?: null;
+            $u['upload_request_note'] = (string)($u['upload_request_note'] ?? '');
             $u['book_count'] = (int)$u['book_count'];
+            if ($u['status'] === 'pending' || ($u['status'] === 'active' && !$u['can_upload'] && $u['upload_requested_at'] !== null)) {
+                $pendingApprovals++;
+            }
         }
         unset($u);
 
@@ -47,18 +61,55 @@ final class AdminController
 
         $totalBooks = (int)$pdo->query('SELECT COUNT(*) FROM books')->fetchColumn();
 
+        // Lesekreise (Freigabe-Gruppen)
+        $groups = $pdo->query(
+            'SELECT g.id, g.name, g.description, g.created_at,
+                    (SELECT COUNT(*) FROM book_group_shares bgs WHERE bgs.group_id = g.id) AS book_count
+             FROM reading_groups g
+             ORDER BY g.name ASC'
+        )->fetchAll();
+        $memberStmt = $pdo->query(
+            'SELECT rgm.group_id, rgm.user_id, u.display_name, u.username
+             FROM reading_group_members rgm
+             JOIN users u ON u.id = rgm.user_id
+             ORDER BY u.display_name ASC'
+        );
+        $membersByGroup = [];
+        foreach ($memberStmt->fetchAll() as $m) {
+            $gid = (int)$m['group_id'];
+            $membersByGroup[$gid][] = [
+                'id' => (int)$m['user_id'],
+                'display_name' => (string)$m['display_name'],
+                'username' => (string)$m['username'],
+            ];
+        }
+        foreach ($groups as &$g) {
+            $gid = (int)$g['id'];
+            $g['id'] = $gid;
+            $g['book_count'] = (int)$g['book_count'];
+            $g['members'] = $membersByGroup[$gid] ?? [];
+            $g['member_ids'] = array_map(static fn(array $x): int => $x['id'], $g['members']);
+        }
+        unset($g);
+
+        $regMode = AuthController::getRegistrationMode();
+
         Http::json([
             'settings' => [
                 'site_name' => Database::getSetting('site_name', 'Bookly – Privates Lesezimmer'),
-                'allow_access_requests' => Database::getSetting('allow_access_requests', '0') === '1',
+                'registration_mode' => $regMode,
+                'allow_access_requests' => $regMode === 'approval',
+                'default_upload_visibility' => Database::getSetting('default_upload_visibility', 'private'),
                 'db_driver' => Database::driver(),
                 'storage_protected' => is_file(Bootstrap::storagePath('.htaccess')) || !str_starts_with(realpath(Bootstrap::storagePath()) ?: '', realpath(Bootstrap::$rootDir) ?: ''),
             ],
             'stats' => [
                 'total_books' => $totalBooks,
                 'total_users' => count($users),
+                'pending_approvals' => $pendingApprovals,
             ],
             'users' => $users,
+            'groups' => $groups,
             'invitations' => $invitations,
             'mail' => \Bookly\Services\MailService::getPublicConfig(),
         ]);
@@ -105,14 +156,25 @@ final class AdminController
                 Database::setSetting('site_name', mb_substr($name, 0, 80));
             }
         }
-        if (array_key_exists('allow_access_requests', $body)) {
-            Database::setSetting('allow_access_requests', !empty($body['allow_access_requests']) ? '1' : '0');
+        if (isset($body['registration_mode']) && in_array($body['registration_mode'], ['closed', 'approval', 'open'], true)) {
+            Database::setSetting('registration_mode', (string)$body['registration_mode']);
+            Database::setSetting('allow_access_requests', $body['registration_mode'] === 'approval' ? '1' : '0');
+        } elseif (array_key_exists('allow_access_requests', $body)) {
+            $allow = !empty($body['allow_access_requests']);
+            Database::setSetting('allow_access_requests', $allow ? '1' : '0');
+            Database::setSetting('registration_mode', $allow ? 'approval' : 'closed');
+        }
+        if (isset($body['default_upload_visibility']) && in_array($body['default_upload_visibility'], ['private', 'all'], true)) {
+            Database::setSetting('default_upload_visibility', (string)$body['default_upload_visibility']);
         }
 
+        $regMode = AuthController::getRegistrationMode();
         Http::json([
             'ok' => true,
             'site_name' => Database::getSetting('site_name', 'Bookly – Privates Lesezimmer'),
-            'allow_access_requests' => Database::getSetting('allow_access_requests', '0') === '1',
+            'registration_mode' => $regMode,
+            'allow_access_requests' => $regMode === 'approval',
+            'default_upload_visibility' => Database::getSetting('default_upload_visibility', 'private'),
         ]);
     }
 
@@ -194,8 +256,17 @@ final class AdminController
             $params[] = $body['role'];
         }
         if (array_key_exists('can_upload', $body)) {
+            $allowUp = !empty($body['can_upload']) ? 1 : 0;
             $updates[] = 'can_upload = ?';
-            $params[] = !empty($body['can_upload']) ? 1 : 0;
+            $params[] = $allowUp;
+            if ($allowUp === 1) {
+                $updates[] = 'upload_requested_at = NULL';
+                $updates[] = "upload_request_note = ''";
+            }
+        }
+        if (!empty($body['dismiss_upload_request'])) {
+            $updates[] = 'upload_requested_at = NULL';
+            $updates[] = "upload_request_note = ''";
         }
         if (isset($body['display_name']) && trim((string)$body['display_name']) !== '') {
             $updates[] = 'display_name = ?';
@@ -263,12 +334,17 @@ final class AdminController
     }
 
     /**
-     * Liste aller aktiven Nutzer (nur ID, Benutzername, Anzeigename) für den Teilen-Dialog.
+     * Liste aller aktiven Nutzer & Lesekreise für den Teilen-/Upload-Dialog.
+     * Datenschutz: Nur für Admins und Nutzer mit Upload-Recht abrufbar.
      */
     public static function listShareTargets(): never
     {
         $me = Auth::requireUser();
-        $stmt = Database::pdo()->prepare(
+        if ($me['role'] !== 'admin' && !$me['can_upload']) {
+            Http::error('Keine Berechtigung zum Abrufen der Freigabe-Ziele.', 403);
+        }
+        $pdo = Database::pdo();
+        $stmt = $pdo->prepare(
             "SELECT id, username, display_name FROM users WHERE status = 'active' AND id != ? ORDER BY display_name ASC"
         );
         $stmt->execute([$me['id']]);
@@ -276,6 +352,116 @@ final class AdminController
         foreach ($rows as &$r) {
             $r['id'] = (int)$r['id'];
         }
-        Http::json(['users' => $rows]);
+        unset($r);
+
+        $gRows = $pdo->query(
+            'SELECT g.id, g.name, g.description,
+                    (SELECT COUNT(*) FROM reading_group_members rgm WHERE rgm.group_id = g.id) AS member_count
+             FROM reading_groups g
+             ORDER BY g.name ASC'
+        )->fetchAll();
+        foreach ($gRows as &$g) {
+            $g['id'] = (int)$g['id'];
+            $g['member_count'] = (int)$g['member_count'];
+        }
+        unset($g);
+
+        Http::json(['users' => $rows, 'groups' => $gRows]);
+    }
+
+    public static function createGroup(): never
+    {
+        $admin = Auth::requireAdmin();
+        $body = Http::jsonBody();
+        $name = mb_substr(trim((string)($body['name'] ?? '')), 0, 120);
+        $desc = mb_substr(trim((string)($body['description'] ?? '')), 0, 255);
+        $memberIds = is_array($body['member_ids'] ?? null) ? array_unique(array_map('intval', $body['member_ids'])) : [];
+
+        if ($name === '') {
+            Http::error('Bitte einen Namen für den Lesekreis eingeben.', 422);
+        }
+
+        $pdo = Database::pdo();
+        $exists = $pdo->prepare('SELECT 1 FROM reading_groups WHERE name = ?');
+        $exists->execute([$name]);
+        if ($exists->fetchColumn()) {
+            Http::error('Ein Lesekreis mit diesem Namen existiert bereits.', 409);
+        }
+
+        $now = Bootstrap::now();
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare('INSERT INTO reading_groups (name, description, created_by, created_at) VALUES (?, ?, ?, ?)')
+                ->execute([$name, $desc, $admin['id'], $now]);
+            $gid = (int)$pdo->lastInsertId();
+            if ($memberIds !== []) {
+                $ins = $pdo->prepare('INSERT INTO reading_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)');
+                foreach ($memberIds as $uid) {
+                    if ($uid > 0) {
+                        $ins->execute([$gid, $uid, $now]);
+                    }
+                }
+            }
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+
+        Http::json(['ok' => true, 'id' => $gid], 201);
+    }
+
+    public static function updateGroup(int $id): never
+    {
+        Auth::requireAdmin();
+        $body = Http::jsonBody();
+        $pdo = Database::pdo();
+
+        $stmt = $pdo->prepare('SELECT * FROM reading_groups WHERE id = ?');
+        $stmt->execute([$id]);
+        if (!$stmt->fetch()) {
+            Http::error('Lesekreis nicht gefunden.', 404);
+        }
+
+        $name = mb_substr(trim((string)($body['name'] ?? '')), 0, 120);
+        $desc = mb_substr(trim((string)($body['description'] ?? '')), 0, 255);
+        if ($name === '') {
+            Http::error('Bitte einen Namen für den Lesekreis eingeben.', 422);
+        }
+
+        $dup = $pdo->prepare('SELECT 1 FROM reading_groups WHERE name = ? AND id != ?');
+        $dup->execute([$name, $id]);
+        if ($dup->fetchColumn()) {
+            Http::error('Ein anderer Lesekreis trägt bereits diesen Namen.', 409);
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare('UPDATE reading_groups SET name = ?, description = ? WHERE id = ?')
+                ->execute([$name, $desc, $id]);
+            if (array_key_exists('member_ids', $body) && is_array($body['member_ids'])) {
+                $pdo->prepare('DELETE FROM reading_group_members WHERE group_id = ?')->execute([$id]);
+                $ins = $pdo->prepare('INSERT INTO reading_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)');
+                $now = Bootstrap::now();
+                foreach (array_unique(array_map('intval', $body['member_ids'])) as $uid) {
+                    if ($uid > 0) {
+                        $ins->execute([$id, $uid, $now]);
+                    }
+                }
+            }
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+
+        Http::json(['ok' => true]);
+    }
+
+    public static function deleteGroup(int $id): never
+    {
+        Auth::requireAdmin();
+        Database::pdo()->prepare('DELETE FROM reading_groups WHERE id = ?')->execute([$id]);
+        Http::json(['ok' => true]);
     }
 }

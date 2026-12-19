@@ -53,7 +53,8 @@ function buildTestZip(string $destPath, array $files): void {
 }
 
 // Temporäres Test-Storage verwenden (produktive Daten unberührt lassen)
-$tmpStorage = sys_get_temp_dir() . '/bookly_test_' . bin2hex(random_bytes(4));
+$baseTmp = getenv('BOOKLY_TEST_TMP') ?: sys_get_temp_dir();
+$tmpStorage = rtrim($baseTmp, '/\\') . '/bookly_test_' . bin2hex(random_bytes(4));
 @mkdir($tmpStorage, 0750, true);
 
 Bootstrap::init(dirname(__DIR__), false);
@@ -278,6 +279,94 @@ assertTrue(str_contains($mh, 'multipart/mixed') && str_contains($mh, '=?UTF-8?B?
 \Bookly\Services\MailService::saveSettings(['driver' => 'smtp', 'from_email' => 'bookly@example.org', 'smtp_host' => 'smtp.example.org', 'smtp_port' => 465, 'smtp_encryption' => 'ssl', 'smtp_user' => 'u', 'smtp_pass' => 'pw']);
 $pub = \Bookly\Services\MailService::getPublicConfig();
 assertTrue($pub['has_password'] === true && !array_key_exists('smtp_pass', $pub) && $pub['smtp_port'] === 465 && \Bookly\Services\MailService::isEnabled(), 'MailService: Einstellungen speichern, Passwort nie im Public-Config');
+
+// 14. Schema v7: Upload-Anfragen, Lesekreise (Gruppen) & Kindle-Katalog
+$v7Tables = array_column($pdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name');
+assertTrue(
+    in_array('reading_groups', $v7Tables, true)
+        && in_array('reading_group_members', $v7Tables, true)
+        && in_array('book_group_shares', $v7Tables, true),
+    'Schema v7: Tabellen reading_groups, reading_group_members & book_group_shares existieren'
+);
+$userCols = array_column($pdo->query('PRAGMA table_info(users)')->fetchAll(), 'name');
+$bookCols = array_column($pdo->query('PRAGMA table_info(books)')->fetchAll(), 'name');
+assertTrue(
+    in_array('upload_requested_at', $userCols, true)
+        && in_array('external_asin', $bookCols, true)
+        && in_array('external_url', $bookCols, true),
+    'Schema v7: Spalten upload_requested_at, external_asin & external_url existieren'
+);
+
+// 15. Lesekreise: Zugriff über Gruppenzugehörigkeit
+$pdo->prepare("INSERT INTO users (username, display_name, password_hash, role, status, can_upload, preferences_json, created_at) VALUES (?, ?, ?, 'reader', 'active', 0, '{}', ?)")
+    ->execute(['carol', 'Carol', password_hash('secret123', PASSWORD_DEFAULT), $now]);
+$carolId = (int)$pdo->lastInsertId();
+$carolUser = ['id' => $carolId, 'role' => 'reader'];
+
+$pdo->prepare('INSERT INTO reading_groups (name, description, created_by, created_at) VALUES (?, ?, ?, ?)')
+    ->execute(['Familie', 'Enge Familie', $aliceId, $now]);
+$famGroupId = (int)$pdo->lastInsertId();
+$pdo->prepare('INSERT INTO reading_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)')
+    ->execute([$famGroupId, $bobId, $now]);
+
+$pdo->prepare("UPDATE books SET visibility = 'selected' WHERE id = ?")->execute([(int)$mdBook['id']]);
+$pdo->prepare('INSERT INTO book_group_shares (book_id, group_id, created_at) VALUES (?, ?, ?)')
+    ->execute([(int)$mdBook['id'], $famGroupId, $now]);
+$mdBookSelected = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$mdBook['id'])->fetch();
+assertTrue(Auth::canAccessBook($bobUser, $mdBookSelected) === true, 'Lesekreis: Gruppenmitglied (Bob) darf freigegebenes Buch lesen');
+assertTrue(Auth::canAccessBook($carolUser, $mdBookSelected) === false, 'Lesekreis: Nicht-Mitglied (Carol) darf Gruppenbuch NICHT lesen');
+
+// 16. Kindle-Katalog-Eintrag & ASIN-Extraktion
+assertTrue(BookIngestService::extractAsin('https://www.amazon.de/dp/B08XYZ1234/ref=sr_1_1') === 'B08XYZ1234', 'Kindle: ASIN wird aus Amazon-URL extrahiert');
+$kindleBook = BookIngestService::createKindleCatalogBook($aliceId, [
+    'title' => 'Der Schatten des Windes',
+    'author' => 'Carlos Ruiz Zafón',
+    'external_asin' => 'https://www.amazon.de/dp/B004L9LH8S',
+    'tags' => ['Fiction / Mystery & Detective', 'Historical'],
+    'visibility' => 'all',
+]);
+assertTrue(
+    $kindleBook['format'] === 'kindle'
+        && $kindleBook['external_asin'] === 'B004L9LH8S'
+        && str_contains((string)$kindleBook['external_url'], 'read.amazon.de/?asin=B004L9LH8S'),
+    'Kindle-Katalog-Buch erzeugt mit ASIN, automatischem Cloud-Reader-Link & Sichtbarkeit'
+);
+$kindleTags = json_decode((string)$kindleBook['tags_json'], true);
+assertTrue(in_array('Krimi', $kindleTags, true) && in_array('Historisch', $kindleTags, true), 'Kindle-Katalog-Buch normalisiert englische Genres automatisch auf Deutsch');
+
+// 17. EPUB-DRM-Erkennung
+$drmXml = '<?xml version="1.0"?><encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></enc:EncryptedData></encryption>';
+$fontObfXml = '<?xml version="1.0"?><encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/></enc:EncryptedData></encryption>';
+assertTrue(\Bookly\Services\EpubParser::hasDrmEncryption($drmXml) === true, 'EpubParser erkennt DRM-Verschlüsselung in encryption.xml');
+assertTrue(\Bookly\Services\EpubParser::hasDrmEncryption($fontObfXml) === false, 'EpubParser erlaubt reine IDPF-Font-Obfuskation');
+
+// 18. KindleClippingsParser (Deutsch & Englisch + Notiz-Zuordnung)
+$clippingsSample = "\xEF\xBB\xBFDer Name der Rose (Eco, Umberto)\r\n- Ihre Markierung auf Seite 42 | Position 510-515 | Hinzugefügt am Montag, 1. Januar 2026 10:00:00\r\n\r\nBücher sind nicht dazu da, dass man ihnen glaubt, sondern dass man sie einer Prüfung unterzieht.\r\n==========\r\nDer Name der Rose (Eco, Umberto)\r\n- Ihre Notiz auf Seite 42 | Position 515 | Hinzugefügt am Montag, 1. Januar 2026 10:01:00\r\n\r\nGroßartiger Leitgedanke!\r\n==========\r\nDune (Frank Herbert)\r\n- Your Highlight on Location 100-104 | Added on Tuesday, January 2, 2026 11:00:00 AM\r\n\r\nI must not fear. Fear is the mind-killer.\r\n==========\r\nDune (Frank Herbert)\r\n- Your Bookmark on Location 120 | Added on Tuesday, January 2, 2026 11:05:00 AM\r\n\r\n\r\n==========\r\n";
+$parsedClips = \Bookly\Services\KindleClippingsParser::parse($clippingsSample);
+assertTrue(
+    count($parsedClips) === 2
+        && $parsedClips[0]['author'] === 'Umberto Eco'
+        && count($parsedClips[0]['highlights']) === 1
+        && $parsedClips[0]['highlights'][0]['note'] === 'Großartiger Leitgedanke!'
+        && count($parsedClips[1]['highlights']) === 1,
+    'KindleClippingsParser parst DE/EN Clippings, verknüpft Notizen & ignoriert Lesezeichen'
+);
+
+// 19. TagService: Normalisierung, Rauschfilter & Keyword-Vorschläge
+$normTags = \Bookly\Services\TagService::normalizeTags(['Fiction / Mystery & Detective / General', 'Science Fiction', 'Krimis', 'Books', 'BISAC123456']);
+assertTrue(
+    in_array('Krimi', $normTags, true)
+        && in_array('Sci-Fi', $normTags, true)
+        && !in_array('General', $normTags, true)
+        && !in_array('Books', $normTags, true),
+    'TagService normalisiert englische/doppelte Genres & filtert Rausch-Tags'
+);
+$suggested = \Bookly\Services\TagService::suggestTagsForBook([
+    'title' => 'Mord am Nordstrand',
+    'description' => 'Kommissar Lindner ermittelt im rätselhaften Fall einer Leiche im Nebel.',
+    'tags_json' => '[]',
+]);
+assertTrue(in_array('Krimi', $suggested, true), 'TagService schlägt passende Kategorie anhand von Titel & Beschreibung vor');
 
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

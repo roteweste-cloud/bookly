@@ -1,4 +1,4 @@
-import { api, apiUrl, esc, state, toast } from './api.js';
+import { api, apiUrl, closeModal, esc, openModal, state, toast } from './api.js';
 import { renderLibrary } from './library.js';
 import { renderAdmin } from './admin.js';
 import { renderReader, destroyReader } from './reader.js';
@@ -59,6 +59,11 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                             <span class="btn-label-short">+ Buch</span>
                         </button>
                     ` : ''}
+                    ${u.role !== 'admin' && !u.can_upload ? `
+                        <button class="btn btn-ghost btn-sm topbar-desktop-only" id="btn-request-upload" ${u.upload_requested_at ? 'disabled title="Deine Anfrage wartet auf Freischaltung"' : 'title="Upload-Berechtigung beim Administrator anfragen"'}>
+                            ${u.upload_requested_at ? 'Upload angefragt' : 'Upload anfragen'}
+                        </button>
+                    ` : ''}
                     <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'notes' ? 'active' : ''}" id="btn-nav-notes" title="Alle Zitate & Gedanken">
                         Notizbuch
                     </button>
@@ -70,7 +75,7 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                     </button>
                     ${u.role === 'admin' ? `
                         <button class="btn btn-ghost btn-sm topbar-desktop-only ${active === 'admin' ? 'active' : ''}" id="btn-nav-admin">
-                            ${active === 'admin' ? '← Bibliothek' : 'Verwaltung'}
+                            ${active === 'admin' ? '← Bibliothek' : `Verwaltung${state.pendingApprovalsCount > 0 ? ` (${state.pendingApprovalsCount})` : ''}`}
                         </button>
                     ` : ''}
                     ${window.BooklyAndroid ? `
@@ -93,9 +98,14 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                             <button class="topbar-more-item" id="btn-nav-notes-m" type="button">Notizbuch (Zitate)</button>
                             <button class="topbar-more-item" id="btn-nav-journal-m" type="button">Lese-Tagebuch</button>
                             <button class="topbar-more-item" id="btn-nav-style-m" type="button">Mein Stil & Empfehlungen</button>
+                            ${u.role !== 'admin' && !u.can_upload ? `
+                                <button class="topbar-more-item" id="btn-request-upload-m" type="button" ${u.upload_requested_at ? 'disabled' : ''}>
+                                    ${u.upload_requested_at ? 'Upload angefragt' : 'Upload-Recht anfragen'}
+                                </button>
+                            ` : ''}
                             ${u.role === 'admin' ? `
                                 <button class="topbar-more-item" id="btn-nav-admin-m" type="button">
-                                    ${active === 'admin' ? '← Bibliothek' : 'Verwaltung'}
+                                    ${active === 'admin' ? '← Bibliothek' : `Verwaltung${state.pendingApprovalsCount > 0 ? ` (${state.pendingApprovalsCount})` : ''}`}
                                 </button>
                             ` : ''}
                             ${window.BooklyAndroid ? `
@@ -159,6 +169,47 @@ export function bindTopbarEvents({ active = 'library', onSearch = null, onAddBoo
     document.getElementById('btn-nav-admin-m')?.addEventListener('click', doAdmin);
     document.getElementById('btn-nav-kindle')?.addEventListener('click', () => openKindleDevicesModal());
     document.getElementById('btn-nav-kindle-m')?.addEventListener('click', () => openKindleDevicesModal());
+    const openUploadRequestModal = () => {
+        if (!state.user || state.user.can_upload || state.user.role === 'admin') return;
+        openModal(`
+            <div class="modal-header">
+                <h2 class="modal-title">Upload-Berechtigung anfragen</h2>
+                <button class="btn btn-ghost btn-sm" id="m-close">✕</button>
+            </div>
+            <p style="font-size:14px;color:var(--ink-muted);margin-top:0">
+                Dein Konto hat derzeit reine Leserechte. Du kannst beim Administrator anfragen, eigene Bücher hochzuladen.
+            </p>
+            <form id="upload-req-form">
+                <div class="field">
+                    <label>Kurze Nachricht an den Administrator (optional)</label>
+                    <textarea class="textarea" name="note" maxlength="300" placeholder="z. B. Ich würde gerne meine eigenen EPUBs teilen…"></textarea>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-ghost" type="button" id="m-cancel">Abbrechen</button>
+                    <button class="btn btn-primary" type="submit">Anfrage senden</button>
+                </div>
+            </form>
+        `, {
+            onMount(modal) {
+                modal.querySelector('#m-close').onclick = closeModal;
+                modal.querySelector('#m-cancel').onclick = closeModal;
+                modal.querySelector('#upload-req-form').addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.target);
+                    try {
+                        const res = await api('/api/user/request-upload', { method: 'POST', body: { note: fd.get('note') } });
+                        state.user.upload_requested_at = res.upload_requested_at;
+                        state.user.upload_request_note = res.upload_request_note || '';
+                        toast(res.message || 'Anfrage gesendet.');
+                        closeModal();
+                        route();
+                    } catch (err) { toast(err.message); }
+                });
+            },
+        });
+    };
+    document.getElementById('btn-request-upload')?.addEventListener('click', openUploadRequestModal);
+    document.getElementById('btn-request-upload-m')?.addEventListener('click', openUploadRequestModal);
     document.getElementById('btn-logout')?.addEventListener('click', doLogout);
     document.getElementById('btn-logout-m')?.addEventListener('click', doLogout);
 
@@ -262,7 +313,10 @@ function renderSetup() {
     });
 }
 
-function renderLogin(showRequestForm = false) {
+function renderLogin(showRegisterForm = false) {
+    const regMode = state.registrationMode || (state.allowAccessRequests ? 'approval' : 'closed');
+    const isOpenReg = regMode === 'open';
+    const canSelfSignUp = regMode === 'open' || regMode === 'approval';
     appEl.innerHTML = `
         <div class="auth-shell">
             <div class="auth-card">
@@ -270,8 +324,8 @@ function renderLogin(showRequestForm = false) {
                     ${renderBrandEmblem('brand-emblem-lg')}
                     <h1 class="auth-brand-title">${esc(state.siteName)}</h1>
                 </div>
-                ${!showRequestForm ? `
-                    <p class="auth-subtitle">Geschlossener Zugang. Bitte melde dich an, um deine Bibliothek zu öffnen.</p>
+                ${!showRegisterForm ? `
+                    <p class="auth-subtitle">${isOpenReg ? 'Melde dich an oder erstelle kostenlos ein Lesekonto.' : 'Geschlossener Zugang. Bitte melde dich an, um deine Bibliothek zu öffnen.'}</p>
                     <form id="login-form">
                         <div class="field">
                             <label>Benutzername oder E-Mail</label>
@@ -289,18 +343,22 @@ function renderLogin(showRequestForm = false) {
                         </div>
                         <button class="btn btn-primary" style="width:100%" type="submit">Eintreten</button>
                     </form>
-                    ${state.allowAccessRequests ? `
+                    ${canSelfSignUp ? `
                         <div class="auth-footer">
-                            Noch kein Konto? <a href="#" id="link-request-access">Zugang anfragen</a>
+                            Noch kein Konto? <a href="#" id="link-request-access">${isOpenReg ? 'Jetzt registrieren' : 'Zugang anfragen'}</a>
                         </div>
                     ` : ''}
                 ` : `
-                    <p class="auth-subtitle">Stelle eine Zugangsanfrage. Nach Freischaltung durch den Administrator kannst du dich anmelden.</p>
+                    <p class="auth-subtitle">
+                        ${isOpenReg
+                            ? 'Erstelle dein Lesekonto und tritt sofort ein. Zum Hochladen eigener Bücher kann dich der Administrator freischalten.'
+                            : 'Stelle eine Zugangsanfrage. Nach Freischaltung durch den Administrator kannst du dich anmelden.'}
+                    </p>
                     <form id="request-form">
                         <div class="field-row">
                             <div class="field">
                                 <label>Benutzername</label>
-                                <input class="input" name="username" required minlength="3">
+                                <input class="input" name="username" required minlength="3" autocomplete="username">
                             </div>
                             <div class="field">
                                 <label>Anzeigename</label>
@@ -309,13 +367,13 @@ function renderLogin(showRequestForm = false) {
                         </div>
                         <div class="field">
                             <label>E-Mail (optional)</label>
-                            <input class="input" type="email" name="email">
+                            <input class="input" type="email" name="email" autocomplete="email">
                         </div>
                         <div class="field">
                             <label>Passwort (mind. 8 Zeichen)</label>
-                            <input class="input" type="password" name="password" required minlength="8">
+                            <input class="input" type="password" name="password" required minlength="8" autocomplete="new-password">
                         </div>
-                        <button class="btn btn-primary" style="width:100%" type="submit">Zugang anfragen</button>
+                        <button class="btn btn-primary" style="width:100%" type="submit">${isOpenReg ? 'Konto erstellen & eintreten' : 'Zugang anfragen'}</button>
                     </form>
                     <div class="auth-footer">
                         <a href="#" id="link-back-login">← Zurück zur Anmeldung</a>
@@ -358,9 +416,18 @@ function renderLogin(showRequestForm = false) {
         e.preventDefault();
         const fd = new FormData(e.target);
         try {
-            const res = await api('/api/auth/request-access', { method: 'POST', body: Object.fromEntries(fd.entries()) });
-            toast(res.message || 'Anfrage gesendet.');
-            renderLogin(false);
+            if (isOpenReg) {
+                const res = await api('/api/auth/register', { method: 'POST', body: Object.fromEntries(fd.entries()) });
+                state.user = res.user;
+                applyUiMode(state.user?.preferences?.ui_mode || 'system');
+                toast('Willkommen im Lesezimmer!');
+                navigate('#/');
+                route();
+            } else {
+                const res = await api('/api/auth/request-access', { method: 'POST', body: Object.fromEntries(fd.entries()) });
+                toast(res.message || 'Anfrage gesendet.');
+                renderLogin(false);
+            }
         } catch (err) {
             toast(err.message);
         }
@@ -504,7 +571,10 @@ async function boot() {
         const status = await api('/api/auth/status');
         state.needsSetup = !!status.needs_setup;
         state.siteName = status.site_name || state.siteName;
+        state.registrationMode = status.registration_mode || (status.allow_access_requests ? 'approval' : 'closed');
         state.allowAccessRequests = !!status.allow_access_requests;
+        state.defaultUploadVisibility = status.default_upload_visibility || 'private';
+        state.pendingApprovalsCount = status.pending_approvals_count || 0;
         state.user = status.user || null;
         document.title = state.siteName;
         applyUiMode(state.user ? (state.user.preferences?.ui_mode || 'system') : undefined);

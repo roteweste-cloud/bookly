@@ -22,9 +22,14 @@ final class ZipReader
 
     public function __construct(string $filePath)
     {
-        if (!is_file($filePath) || !is_readable($filePath)) {
+        if (!is_file($filePath)) {
             throw new RuntimeException('ZIP-Datei nicht lesbar.');
         }
+        $probe = @fopen($filePath, 'rb');
+        if ($probe === false) {
+            throw new RuntimeException('ZIP-Datei nicht lesbar.');
+        }
+        fclose($probe);
         $this->filePath = $filePath;
 
         if (class_exists(\ZipArchive::class)) {

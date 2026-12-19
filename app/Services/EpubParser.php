@@ -31,6 +31,15 @@ final class EpubParser
             throw new RuntimeException('Ungültige EPUB-Datei: META-INF/container.xml fehlt.');
         }
 
+        // DRM-Erkennung (META-INF/encryption.xml – reine Schriftarten-Obfuskation bleibt erlaubt)
+        $encryptionXml = $zip->get('META-INF/encryption.xml');
+        if ($encryptionXml !== null && self::hasDrmEncryption($encryptionXml)) {
+            throw new RuntimeException(
+                'Diese EPUB-Datei ist kopiergeschützt (DRM) und kann nicht direkt importiert werden. '
+                . 'Tipp: Lege das Buch unter „Kindle / Extern“ als Katalog-Eintrag mit Cover & Link an oder verwende eine DRM-freie EPUB-Version.'
+            );
+        }
+
         $opfPath = self::findOpfPath($containerXml);
         if ($opfPath === null) {
             throw new RuntimeException('Ungültige EPUB-Datei: OPF-Paketdokument nicht gefunden.');
@@ -395,5 +404,42 @@ final class EpubParser
             }
         }
         return null;
+    }
+
+    /**
+     * Prüft META-INF/encryption.xml auf echten DRM-Kopierschutz.
+     * Reine Schriftarten-Obfuskation (IDPF / Adobe Font Mangling) gilt nicht als DRM.
+     */
+    public static function hasDrmEncryption(string $encryptionXml): bool
+    {
+        $prev = libxml_use_internal_errors(true);
+        $dom = new DOMDocument();
+        $ok = @$dom->loadXML($encryptionXml, LIBXML_NONET);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+
+        if (!$ok) {
+            return str_contains($encryptionXml, 'EncryptedData');
+        }
+
+        $xpath = new DOMXPath($dom);
+        $fontObfuscationAlgs = [
+            'http://www.idpf.org/2008/embedding',
+            'http://ns.adobe.com/pdf/enc#rc',
+        ];
+
+        $nodes = $xpath->query('//*[local-name()="EncryptedData"]');
+        if (!$nodes || $nodes->length === 0) {
+            return false;
+        }
+
+        foreach ($nodes as $node) {
+            $method = $xpath->query('.//*[local-name()="EncryptionMethod"]/@Algorithm', $node);
+            $alg = ($method && $method->length > 0) ? strtolower(trim((string)$method->item(0)?->nodeValue)) : '';
+            if ($alg === '' || !in_array($alg, $fontObfuscationAlgs, true)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

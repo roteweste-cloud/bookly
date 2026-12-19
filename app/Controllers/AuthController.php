@@ -10,14 +10,33 @@ use Bookly\Http;
 
 final class AuthController
 {
+    public static function getRegistrationMode(): string
+    {
+        $mode = Database::getSetting('registration_mode', '');
+        if (in_array($mode, ['closed', 'approval', 'open'], true)) {
+            return $mode;
+        }
+        return Database::getSetting('allow_access_requests', '0') === '1' ? 'approval' : 'closed';
+    }
+
     public static function status(): never
     {
         $needsSetup = !Auth::hasAnyUsers();
         $user = $needsSetup ? null : Auth::currentUser();
+        $regMode = self::getRegistrationMode();
+        $pendingApprovals = 0;
+        if ($user && $user['role'] === 'admin') {
+            $pendingApprovals = (int)Database::pdo()->query(
+                "SELECT COUNT(*) FROM users WHERE status = 'pending' OR (status = 'active' AND can_upload = 0 AND upload_requested_at IS NOT NULL)"
+            )->fetchColumn();
+        }
         Http::json([
             'needs_setup' => $needsSetup,
             'site_name' => Database::getSetting('site_name', 'Bookly – Privates Lesezimmer'),
-            'allow_access_requests' => Database::getSetting('allow_access_requests', '0') === '1',
+            'registration_mode' => $regMode,
+            'allow_access_requests' => $regMode === 'approval',
+            'default_upload_visibility' => Database::getSetting('default_upload_visibility', 'private'),
+            'pending_approvals_count' => $pendingApprovals,
             'csrf_token' => Auth::csrfToken(),
             'user' => $user,
         ]);
@@ -203,9 +222,64 @@ final class AuthController
         ], 201);
     }
 
+    public static function register(): never
+    {
+        if (self::getRegistrationMode() !== 'open') {
+            Http::error('Die offene Registrierung ist derzeit nicht aktiviert.', 403);
+        }
+        Auth::checkRateLimit();
+
+        $body = Http::jsonBody();
+        $username = trim((string)($body['username'] ?? ''));
+        $displayName = trim((string)($body['display_name'] ?? $username));
+        $email = trim((string)($body['email'] ?? ''));
+        $password = (string)($body['password'] ?? '');
+
+        if (!preg_match('/^[a-zA-Z0-9._-]{3,40}$/', $username)) {
+            Http::error('Benutzername muss 3–40 Zeichen lang sein (Buchstaben, Zahlen, ., _, -).', 422);
+        }
+        if (mb_strlen($password) < 8) {
+            Http::error('Das Passwort muss mindestens 8 Zeichen lang sein.', 422);
+        }
+        if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            Http::error('Bitte eine gültige E-Mail-Adresse eingeben.', 422);
+        }
+
+        $pdo = Database::pdo();
+        $exists = $pdo->prepare('SELECT 1 FROM users WHERE username = ? OR (email IS NOT NULL AND email = ?)');
+        $exists->execute([$username, $email !== '' ? $email : null]);
+        if ($exists->fetchColumn()) {
+            Http::error('Benutzername oder E-Mail ist bereits vergeben.', 409);
+        }
+
+        // Neue Selbstregistrierungen starten sofort aktiv als Leser, aber ohne Upload-Recht (Admin-Freigabe)
+        $pdo->prepare(
+            'INSERT INTO users (username, email, display_name, password_hash, role, status, can_upload, preferences_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
+        )->execute([
+            $username,
+            $email !== '' ? $email : null,
+            $displayName !== '' ? $displayName : $username,
+            password_hash($password, PASSWORD_DEFAULT),
+            'reader',
+            'active',
+            '{}',
+            Bootstrap::now(),
+        ]);
+
+        $userId = (int)$pdo->lastInsertId();
+        Auth::loginUser($userId, true);
+
+        Http::json([
+            'ok' => true,
+            'user' => Auth::currentUser(),
+            'csrf_token' => Auth::csrfToken(),
+        ], 201);
+    }
+
     public static function requestAccess(): never
     {
-        if (Database::getSetting('allow_access_requests', '0') !== '1') {
+        if (self::getRegistrationMode() !== 'approval') {
             Http::error('Zugangsanfragen sind derzeit nicht aktiviert.', 403);
         }
         Auth::checkRateLimit();
@@ -233,9 +307,10 @@ final class AuthController
             Http::error('Benutzername oder E-Mail ist bereits vergeben.', 409);
         }
 
+        // Auch Zugangsanfragen starten ohne automatisches Upload-Recht
         $pdo->prepare(
             'INSERT INTO users (username, email, display_name, password_hash, role, status, can_upload, preferences_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)'
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
         )->execute([
             $username,
             $email !== '' ? $email : null,
@@ -251,6 +326,28 @@ final class AuthController
             'ok' => true,
             'message' => 'Deine Anfrage wurde gespeichert. Sobald der Administrator dein Konto freischaltet, kannst du dich anmelden.',
         ], 201);
+    }
+
+    public static function requestUploadPermission(): never
+    {
+        $user = Auth::requireUser();
+        if ($user['role'] === 'admin' || $user['can_upload']) {
+            Http::error('Du hast bereits die Berechtigung zum Hochladen von Büchern.', 422);
+        }
+        $body = Http::jsonBody();
+        $note = mb_substr(trim((string)($body['note'] ?? '')), 0, 300);
+        $now = Bootstrap::now();
+
+        Database::pdo()->prepare(
+            'UPDATE users SET upload_requested_at = ?, upload_request_note = ? WHERE id = ?'
+        )->execute([$now, $note, $user['id']]);
+
+        Http::json([
+            'ok' => true,
+            'upload_requested_at' => $now,
+            'upload_request_note' => $note,
+            'message' => 'Deine Anfrage für Upload-Rechte wurde an den Administrator gesendet.',
+        ]);
     }
 
     public static function updatePreferences(): never

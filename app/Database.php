@@ -104,7 +104,9 @@ final class Database
             // Standard-Einstellungen setzen
             self::setSetting('site_name', 'Bookly – Privates Lesezimmer');
             self::setSetting('allow_access_requests', '0');
-            self::setSetting('schema_version', '4');
+            self::setSetting('registration_mode', 'closed');
+            self::setSetting('default_upload_visibility', 'private');
+            self::setSetting('schema_version', '7');
         }
 
         self::migrateSchema($pdo);
@@ -365,7 +367,123 @@ final class Database
             $pdo->exec('CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_book ON kindle_sends(user_id, book_id, created_at)');
             $pdo->exec('CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_rate ON kindle_sends(user_id, created_at)');
         }
-        self::setSetting('schema_version', '6');
+
+        // Migration v7: Upload-Anfragen, Lesekreise (Gruppen) & Kindle-Katalog-Felder
+        $hasUploadReq = self::hasColumn($pdo, 'users', 'upload_requested_at');
+        if (!$hasUploadReq) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec('ALTER TABLE users ADD COLUMN upload_requested_at DATETIME NULL AFTER can_upload');
+                $pdo->exec("ALTER TABLE users ADD COLUMN upload_request_note VARCHAR(300) NOT NULL DEFAULT '' AFTER upload_requested_at");
+            } else {
+                $pdo->exec('ALTER TABLE users ADD COLUMN upload_requested_at TEXT');
+                $pdo->exec("ALTER TABLE users ADD COLUMN upload_request_note TEXT NOT NULL DEFAULT ''");
+            }
+        }
+
+        $hasExternalAsin = self::hasColumn($pdo, 'books', 'external_asin');
+        if (!$hasExternalAsin) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec("ALTER TABLE books ADD COLUMN external_asin VARCHAR(32) NOT NULL DEFAULT '' AFTER tags_json");
+                $pdo->exec("ALTER TABLE books ADD COLUMN external_url VARCHAR(500) NOT NULL DEFAULT '' AFTER external_asin");
+            } else {
+                $pdo->exec("ALTER TABLE books ADD COLUMN external_asin TEXT NOT NULL DEFAULT ''");
+                $pdo->exec("ALTER TABLE books ADD COLUMN external_url TEXT NOT NULL DEFAULT ''");
+            }
+        }
+
+        if (self::$driver === 'mysql') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_groups (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    name VARCHAR(120) NOT NULL UNIQUE,
+                    description VARCHAR(255) NOT NULL DEFAULT '',
+                    created_by INT NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    CONSTRAINT fk_rg_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_group_members (
+                    group_id INT NOT NULL,
+                    user_id INT NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (group_id, user_id),
+                    INDEX idx_rgm_user (user_id),
+                    CONSTRAINT fk_rgm_group FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_rgm_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS book_group_shares (
+                    book_id INT NOT NULL,
+                    group_id INT NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (book_id, group_id),
+                    INDEX idx_bgs_group (group_id),
+                    CONSTRAINT fk_bgs_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_bgs_group FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS reading_group_members (
+                    group_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, user_id),
+                    FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS book_group_shares (
+                    book_id INTEGER NOT NULL,
+                    group_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (book_id, group_id),
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+                    FOREIGN KEY (group_id) REFERENCES reading_groups(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_rgm_user ON reading_group_members(user_id)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_bgs_group ON book_group_shares(group_id)');
+        }
+
+        // Abwärtskompatible Initialisierung von registration_mode & default_upload_visibility
+        if (self::getSetting('registration_mode', '') === '') {
+            $legacy = self::getSetting('allow_access_requests', '0') === '1';
+            self::setSetting('registration_mode', $legacy ? 'approval' : 'closed');
+        }
+        if (self::getSetting('default_upload_visibility', '') === '') {
+            self::setSetting('default_upload_visibility', 'private');
+        }
+
+        self::setSetting('schema_version', '7');
+    }
+
+    private static function hasColumn(PDO $pdo, string $table, string $column): bool
+    {
+        if (self::$driver === 'mysql') {
+            $stmt = $pdo->query("SHOW COLUMNS FROM `{$table}` LIKE " . $pdo->quote($column));
+            return (bool)$stmt->fetch();
+        }
+        $stmt = $pdo->query("PRAGMA table_info({$table})");
+        foreach ($stmt->fetchAll() as $col) {
+            if (($col['name'] ?? '') === $column) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static function getSetting(string $key, string $default = ''): string

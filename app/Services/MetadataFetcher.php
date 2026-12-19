@@ -77,7 +77,7 @@ final class MetadataFetcher
                 'published_year' => $year,
                 'isbn' => '',
                 'language' => 'de',
-                'tags' => array_slice((array)($r['genres'] ?? []), 0, 5),
+                'tags' => TagService::normalizeTags((array)($r['genres'] ?? [])),
                 'cover_url' => $hiRes,
             ];
         }
@@ -131,7 +131,7 @@ final class MetadataFetcher
                 'published_year' => $year,
                 'isbn' => $isbn,
                 'language' => substr(strtolower((string)($v['language'] ?? 'de')), 0, 2),
-                'tags' => array_slice((array)($v['categories'] ?? []), 0, 5),
+                'tags' => TagService::normalizeTags((array)($v['categories'] ?? [])),
                 'cover_url' => $cover,
             ];
         }
@@ -173,7 +173,7 @@ final class MetadataFetcher
                 'published_year' => !empty($d['first_publish_year']) ? (string)$d['first_publish_year'] : '',
                 'isbn' => (string)(($d['isbn'][0] ?? '')),
                 'language' => 'de',
-                'tags' => array_slice((array)($d['subject'] ?? []), 0, 5),
+                'tags' => TagService::normalizeTags((array)($d['subject'] ?? [])),
                 'cover_url' => $cover,
             ];
         }

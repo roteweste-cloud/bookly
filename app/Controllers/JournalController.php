@@ -312,7 +312,7 @@ final class JournalController
              FROM user_book_state s
              JOIN books b ON b.id = s.book_id
              WHERE s.user_id = ?
-               AND b.format != 'pdf'
+               AND b.format NOT IN ('pdf', 'kindle')
                AND b.chapter_count >= 1
                AND (s.status = 'reading' OR (s.progress > 0.005 AND s.progress < 0.96))
              ORDER BY COALESCE(s.last_read_at, s.updated_at) DESC
@@ -323,16 +323,17 @@ final class JournalController
 
         // Fallback: falls noch kein Buch aktiv gelesen wird, das neueste ungelesene Text-Buch nehmen
         if ($books === []) {
+            $accSql = Auth::accessibleBooksSql('b', ':adm', ':u1', ':u2', ':u3');
             $fbStmt = $pdo->prepare(
                 "SELECT b.id, b.uuid, b.title, b.author, b.chapter_count,
                         0 AS chapter_index, 0 AS max_chapter_index, 0 AS max_char_offset, 0.0 AS progress, b.created_at AS last_read_at
                  FROM books b
-                 WHERE b.format != 'pdf' AND b.chapter_count >= 1
-                   AND (b.owner_id = ? OR b.visibility = 'all' OR EXISTS (SELECT 1 FROM book_shares bs WHERE bs.book_id = b.id AND bs.user_id = ?))
+                 WHERE b.format NOT IN ('pdf', 'kindle') AND b.chapter_count >= 1
+                   AND {$accSql}
                  ORDER BY b.created_at DESC
                  LIMIT 4"
             );
-            $fbStmt->execute([$uid, $uid]);
+            $fbStmt->execute([':adm' => 0, ':u1' => $uid, ':u2' => $uid, ':u3' => $uid]);
             $books = $fbStmt->fetchAll();
         }
         if ($books === []) {

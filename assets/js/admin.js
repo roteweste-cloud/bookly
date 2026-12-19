@@ -1,4 +1,4 @@
-import { api, esc, state, toast } from './api.js';
+import { api, closeModal, esc, openModal, state, toast } from './api.js';
 import { renderTopbar, bindTopbarEvents } from './app.js';
 
 export async function renderAdmin(container) {
@@ -9,13 +9,22 @@ export async function renderAdmin(container) {
     `;
     bindTopbarEvents({ active: 'admin' });
 
-    let data;
+    let data, tagsData = { tags: [], untagged_count: 0 };
     try {
-        data = await api('/api/admin/overview');
+        [data, tagsData] = await Promise.all([
+            api('/api/admin/overview'),
+            api('/api/tags').catch(() => ({ tags: [], untagged_count: 0 })),
+        ]);
+        state.pendingApprovalsCount = data.stats?.pending_approvals || 0;
     } catch (err) {
         toast(err.message);
         return;
     }
+
+    const activeUsers = (data.users || []).filter(u => u.status === 'active');
+    const groups = data.groups || [];
+    const regMode = data.settings.registration_mode || (data.settings.allow_access_requests ? 'approval' : 'closed');
+    const defVis = data.settings.default_upload_visibility || 'private';
 
     const main = container.querySelector('main');
     main.innerHTML = `
@@ -28,19 +37,32 @@ export async function renderAdmin(container) {
                             <label>Name der Plattform</label>
                             <input class="input" name="site_name" value="${esc(data.settings.site_name)}" required>
                         </div>
-                        <div class="field" style="justify-content:flex-end">
-                            <label class="checkbox-row" style="margin-bottom:8px">
-                                <input type="checkbox" name="allow_access_requests" ${data.settings.allow_access_requests ? 'checked' : ''}>
-                                „Zugang anfragen“ auf der Login-Seite aktivieren (manuelle Freischaltung)
-                            </label>
+                        <div class="field">
+                            <label>Registrierungs-Modus</label>
+                            <select class="select" name="registration_mode">
+                                <option value="open" ${regMode === 'open' ? 'selected' : ''}>Offene Registrierung (sofort lesen, Upload nur nach Freigabe)</option>
+                                <option value="approval" ${regMode === 'approval' ? 'selected' : ''}>Zugangsanfragen (manuelle Konto-Freischaltung)</option>
+                                <option value="closed" ${regMode === 'closed' ? 'selected' : ''}>Geschlossen (nur per Einladungslink)</option>
+                            </select>
                         </div>
                     </div>
-                    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
-                        <span style="font-size:12px;color:var(--ink-muted)">
-                            Datenbank: <strong>${esc(data.settings.db_driver.toUpperCase())}</strong> ·
-                            Bücher: <strong>${data.stats.total_books}</strong> ·
-                            Speicherschutz: <strong>${data.settings.storage_protected ? 'Aktiv (.htaccess)' : 'Prüfen'}</strong>
-                        </span>
+                    <div class="field-row">
+                        <div class="field">
+                            <label>Standard-Sichtbarkeit beim Buch-Upload</label>
+                            <select class="select" name="default_upload_visibility">
+                                <option value="private" ${defVis === 'private' ? 'selected' : ''}>Privat (nur für mich)</option>
+                                <option value="all" ${defVis === 'all' ? 'selected' : ''}>Alle Mitglieder</option>
+                            </select>
+                        </div>
+                        <div class="field" style="justify-content:flex-end">
+                            <span style="font-size:12px;color:var(--ink-muted);margin-bottom:8px">
+                                Datenbank: <strong>${esc(data.settings.db_driver.toUpperCase())}</strong> ·
+                                Bücher: <strong>${data.stats.total_books}</strong> ·
+                                Speicherschutz: <strong>${data.settings.storage_protected ? 'Aktiv (.htaccess)' : 'Prüfen'}</strong>
+                            </span>
+                        </div>
+                    </div>
+                    <div style="display:flex;justify-content:flex-end">
                         <button class="btn btn-primary btn-sm" type="submit">Einstellungen speichern</button>
                     </div>
                 </form>
@@ -157,11 +179,27 @@ export async function renderAdmin(container) {
                                     <div style="font-size:12px;color:var(--ink-muted)">@${esc(u.username)} ${u.email ? '· ' + esc(u.email) : ''}</div>
                                 </td>
                                 <td>${u.role === 'admin' ? 'Admin' : 'Leser'}</td>
-                                <td><span class="status-chip status-${esc(u.status)}">${u.status === 'active' ? 'Aktiv' : (u.status === 'pending' ? 'Wartet auf Freischaltung' : 'Deaktiviert')}</span></td>
                                 <td>
-                                    <button class="btn btn-ghost btn-sm" data-toggle-upload="${u.id}" data-cur="${u.can_upload ? '1' : '0'}">
-                                        ${u.can_upload ? 'Erlaubt' : 'Nur Lesen'}
-                                    </button>
+                                    <span class="status-chip status-${esc(u.status)}">${u.status === 'active' ? 'Aktiv' : (u.status === 'pending' ? 'Wartet auf Freischaltung' : 'Deaktiviert')}</span>
+                                    ${u.status === 'active' && !u.can_upload && u.upload_requested_at ? `
+                                        <div style="margin-top:4px">
+                                            <span class="status-chip status-pending">Upload angefragt</span>
+                                            ${u.upload_request_note ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:2px">„${esc(u.upload_request_note)}“</div>` : ''}
+                                        </div>
+                                    ` : ''}
+                                </td>
+                                <td>
+                                    ${u.role === 'admin' ? '<span style="font-size:12px;color:var(--ink-muted)">Immer (Admin)</span>' : `
+                                        <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+                                            <button class="btn ${u.can_upload ? 'btn-sm' : 'btn-ghost btn-sm'}" data-toggle-upload="${u.id}" data-cur="${u.can_upload ? '1' : '0'}">
+                                                ${u.can_upload ? '✓ Upload erlaubt' : 'Nur Lesen'}
+                                            </button>
+                                            ${!u.can_upload && u.upload_requested_at ? `
+                                                <button class="btn btn-primary btn-sm" data-approve-upload="${u.id}">Freischalten</button>
+                                                <button class="btn btn-ghost btn-sm" data-dismiss-upload="${u.id}" title="Anfrage ablehnen">✕</button>
+                                            ` : ''}
+                                        </div>
+                                    `}
                                 </td>
                                 <td>${u.book_count}</td>
                                 <td style="display:flex;gap:6px;flex-wrap:wrap">
@@ -178,6 +216,81 @@ export async function renderAdmin(container) {
                     </tbody>
                 </table>
             </section>
+
+            <section class="panel">
+                <h2>Lesekreise (Freigabe-Gruppen)</h2>
+                <p style="font-size:13px;color:var(--ink-muted);margin-top:-6px;margin-bottom:14px">
+                    Bündle Mitglieder in Kreise (z. B. <em>Familie</em> oder <em>Freunde</em>), um private Bücher mit einem Klick an die richtige Gruppe freizugeben.
+                </p>
+                <form id="admin-create-group" style="margin-bottom:18px;padding-bottom:16px;border-bottom:1px solid var(--border)">
+                    <div class="field-row">
+                        <div class="field" style="margin:0">
+                            <label>Name des Lesekreises</label>
+                            <input class="input" name="name" required placeholder="z. B. Familie">
+                        </div>
+                        <div class="field" style="margin:0">
+                            <label>Beschreibung (optional)</label>
+                            <input class="input" name="description" placeholder="z. B. Persönliche Bücher für die Familie">
+                        </div>
+                    </div>
+                    <div class="field" style="margin-top:10px;margin-bottom:10px">
+                        <label>Mitglieder auswählen</label>
+                        <div class="group-chip-list">
+                            ${activeUsers.length === 0 ? '<span style="font-size:12px;color:var(--ink-muted)">Keine aktiven Mitglieder.</span>' : activeUsers.map(u => `
+                                <label class="checkbox-row" style="font-size:13px">
+                                    <input type="checkbox" name="member_ids" value="${u.id}">
+                                    ${esc(u.display_name)} <span style="color:var(--ink-faint)">(@${esc(u.username)})</span>
+                                </label>
+                            `).join('')}
+                        </div>
+                    </div>
+                    <button class="btn btn-primary btn-sm" type="submit">+ Lesekreis anlegen</button>
+                </form>
+
+                <table class="data-table">
+                    <thead><tr><th>Lesekreis</th><th>Mitglieder</th><th>Geteilte Bücher</th><th></th></tr></thead>
+                    <tbody>
+                        ${groups.length === 0 ? '<tr><td colspan="4" style="color:var(--ink-muted)">Noch keine Lesekreise angelegt.</td></tr>' : groups.map(g => `
+                            <tr>
+                                <td>
+                                    <strong>${esc(g.name)}</strong>
+                                    ${g.description ? `<div style="font-size:12px;color:var(--ink-muted)">${esc(g.description)}</div>` : ''}
+                                </td>
+                                <td style="font-size:13px">
+                                    ${g.members.length === 0 ? '<span style="color:var(--ink-faint)">Keine</span>' : g.members.map(m => `<span class="dossier-tag">${esc(m.display_name)}</span>`).join(' ')}
+                                </td>
+                                <td>${g.book_count}</td>
+                                <td style="text-align:right;white-space:nowrap">
+                                    <button class="btn btn-ghost btn-sm" data-edit-group="${g.id}">Bearbeiten</button>
+                                    <button class="btn btn-danger btn-sm" data-del-group="${g.id}">Löschen</button>
+                                </td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </section>
+
+            <section class="panel">
+                <h2>Tag-Verwaltung (Umbenennen & Zusammenführen)</h2>
+                <p style="font-size:13px;color:var(--ink-muted);margin-top:-6px;margin-bottom:14px">
+                    Vereinheitliche bestehende Tags über alle Bücher hinweg (z. B. <em>Krimis</em> → <em>Krimi</em>). Leeres Ziel-Feld entfernt das Tag.
+                </p>
+                ${(tagsData.tags || []).length === 0 ? '<p style="font-size:13px;color:var(--ink-muted)">Noch keine Tags in der Bibliothek vergeben.</p>' : `
+                    <form id="admin-rename-tag" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-bottom:12px">
+                        <div class="field" style="margin:0;min-width:180px">
+                            <label>Vorhandenes Tag</label>
+                            <select class="select" name="from" required>
+                                ${tagsData.tags.map(t => `<option value="${esc(t.name)}">${esc(t.name)} (${t.count})</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;min-width:180px;flex:1">
+                            <label>Neuer Name (leer = entfernen)</label>
+                            <input class="input" name="to" placeholder="z. B. Krimi">
+                        </div>
+                        <button class="btn btn-primary btn-sm" type="submit" style="height:40px">Anwenden</button>
+                    </form>
+                `}
+            </section>
         </div>
     `;
 
@@ -189,11 +302,14 @@ export async function renderAdmin(container) {
                 method: 'PUT',
                 body: {
                     site_name: fd.get('site_name'),
-                    allow_access_requests: fd.get('allow_access_requests') === 'on',
+                    registration_mode: fd.get('registration_mode'),
+                    default_upload_visibility: fd.get('default_upload_visibility'),
                 },
             });
             state.siteName = res.site_name;
+            state.registrationMode = res.registration_mode;
             state.allowAccessRequests = res.allow_access_requests;
+            state.defaultUploadVisibility = res.default_upload_visibility;
             document.title = state.siteName;
             toast('Einstellungen gespeichert.');
             renderAdmin(container);
@@ -284,6 +400,104 @@ export async function renderAdmin(container) {
         toast('Upload-Recht aktualisiert.');
         renderAdmin(container);
     }));
+
+    main.querySelectorAll('[data-approve-upload]').forEach(btn => btn.addEventListener('click', async () => {
+        await api(`/api/admin/users/${btn.dataset.approveUpload}`, { method: 'PATCH', body: { can_upload: true } });
+        toast('Upload-Recht freigeschaltet.');
+        renderAdmin(container);
+    }));
+
+    main.querySelectorAll('[data-dismiss-upload]').forEach(btn => btn.addEventListener('click', async () => {
+        await api(`/api/admin/users/${btn.dataset.dismissUpload}`, { method: 'PATCH', body: { dismiss_upload_request: true } });
+        toast('Upload-Anfrage abgelehnt.');
+        renderAdmin(container);
+    }));
+
+    // Lesekreise anlegen, bearbeiten, löschen
+    main.querySelector('#admin-create-group')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const form = e.target;
+        const fd = new FormData(form);
+        const memberIds = [...form.querySelectorAll('input[name="member_ids"]:checked')].map(i => parseInt(i.value, 10));
+        try {
+            await api('/api/admin/groups', {
+                method: 'POST',
+                body: { name: fd.get('name'), description: fd.get('description'), member_ids: memberIds },
+            });
+            toast('Lesekreis angelegt.');
+            renderAdmin(container);
+        } catch (err) { toast(err.message); }
+    });
+
+    main.querySelectorAll('[data-edit-group]').forEach(btn => btn.addEventListener('click', () => {
+        const g = groups.find(x => x.id === parseInt(btn.dataset.editGroup, 10));
+        if (!g) return;
+        const mSet = new Set(g.member_ids || []);
+        openModal(`
+            <div class="modal-header">
+                <h2 class="modal-title">Lesekreis bearbeiten</h2>
+                <button class="btn btn-ghost btn-sm" id="m-close">✕</button>
+            </div>
+            <form id="edit-group-form">
+                <div class="field"><label>Name</label><input class="input" name="name" value="${esc(g.name)}" required></div>
+                <div class="field"><label>Beschreibung</label><input class="input" name="description" value="${esc(g.description || '')}"></div>
+                <div class="field">
+                    <label>Mitglieder</label>
+                    <div class="group-chip-list">
+                        ${activeUsers.map(u => `
+                            <label class="checkbox-row" style="font-size:13px">
+                                <input type="checkbox" name="member_ids" value="${u.id}" ${mSet.has(u.id) ? 'checked' : ''}>
+                                ${esc(u.display_name)} <span style="color:var(--ink-faint)">(@${esc(u.username)})</span>
+                            </label>
+                        `).join('')}
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-ghost" type="button" id="m-cancel">Abbrechen</button>
+                    <button class="btn btn-primary" type="submit">Speichern</button>
+                </div>
+            </form>
+        `, {
+            onMount(modal) {
+                modal.querySelector('#m-close').onclick = closeModal;
+                modal.querySelector('#m-cancel').onclick = closeModal;
+                modal.querySelector('#edit-group-form').addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.target);
+                    const memberIds = [...modal.querySelectorAll('input[name="member_ids"]:checked')].map(i => parseInt(i.value, 10));
+                    try {
+                        await api(`/api/admin/groups/${g.id}`, {
+                            method: 'PUT',
+                            body: { name: fd.get('name'), description: fd.get('description'), member_ids: memberIds },
+                        });
+                        toast('Lesekreis aktualisiert.');
+                        closeModal();
+                        renderAdmin(container);
+                    } catch (err) { toast(err.message); }
+                });
+            },
+        });
+    }));
+
+    main.querySelectorAll('[data-del-group]').forEach(btn => btn.addEventListener('click', async () => {
+        if (!confirm('Diesen Lesekreis wirklich löschen?')) return;
+        await api(`/api/admin/groups/${btn.dataset.delGroup}`, { method: 'DELETE' });
+        toast('Lesekreis gelöscht.');
+        renderAdmin(container);
+    }));
+
+    main.querySelector('#admin-rename-tag')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const from = fd.get('from');
+        const to = String(fd.get('to') || '').trim();
+        if (!to && !confirm(`Tag „${from}“ wirklich aus allen Büchern entfernen?`)) return;
+        try {
+            const res = await api('/api/admin/tags/rename', { method: 'POST', body: { from, to } });
+            toast(`${res.updated_books} Buch/Bücher aktualisiert.`);
+            renderAdmin(container);
+        } catch (err) { toast(err.message); }
+    });
 
     main.querySelectorAll('[data-del-user]').forEach(btn => btn.addEventListener('click', async () => {
         if (!confirm('Diesen Benutzer wirklich dauerhaft löschen?')) return;

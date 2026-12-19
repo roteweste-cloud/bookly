@@ -10,6 +10,7 @@ use Bookly\Http;
 use Bookly\Services\AutoCoverService;
 use Bookly\Services\BookIngestService;
 use Bookly\Services\ImageService;
+use Bookly\Services\TagService;
 
 final class BookController
 {
@@ -18,6 +19,7 @@ final class BookController
         $user = Auth::requireUser();
         $pdo = Database::pdo();
 
+        $accSql = Auth::accessibleBooksSql('b', ':is_admin', ':uid2', ':uid3', ':uid4');
         $sql = "
             SELECT b.*,
                    u.display_name AS owner_name,
@@ -39,14 +41,7 @@ final class BookController
             FROM books b
             JOIN users u ON u.id = b.owner_id
             LEFT JOIN user_book_state s ON s.book_id = b.id AND s.user_id = :uid
-            WHERE (
-                :is_admin = 1
-                OR b.owner_id = :uid2
-                OR b.visibility = 'all'
-                OR (b.visibility = 'selected' AND EXISTS (
-                    SELECT 1 FROM book_shares bs WHERE bs.book_id = b.id AND bs.user_id = :uid3
-                ))
-            )
+            WHERE {$accSql}
             ORDER BY COALESCE(s.last_read_at, b.created_at) DESC
         ";
 
@@ -59,11 +54,16 @@ final class BookController
             ':is_admin' => $user['role'] === 'admin' ? 1 : 0,
             ':uid2' => $user['id'],
             ':uid3' => $user['id'],
+            ':uid4' => $user['id'],
         ]);
 
+        $rows = $stmt->fetchAll();
+        $shareMeta = self::loadShareMetaForBooks($rows, $user);
+
         $books = [];
-        foreach ($stmt->fetchAll() as $row) {
-            $books[] = self::formatBook($row, $user);
+        foreach ($rows as $row) {
+            $bid = (int)$row['id'];
+            $books[] = self::formatBook($row, $user, $shareMeta[$bid] ?? null);
         }
 
         Http::json(['books' => $books]);
@@ -93,14 +93,26 @@ final class BookController
             Http::error('Die Datei überschreitet die maximal zulässige Größe.', 413);
         }
 
+        $visibility = (string)($_POST['visibility'] ?? Database::getSetting('default_upload_visibility', 'private'));
+        $rawTags = isset($_POST['tags']) ? (json_decode((string)$_POST['tags'], true) ?: []) : [];
+        $shareUserIds = isset($_POST['share_user_ids']) ? (json_decode((string)$_POST['share_user_ids'], true) ?: []) : [];
+        $shareGroupIds = isset($_POST['share_group_ids']) ? (json_decode((string)$_POST['share_group_ids'], true) ?: []) : [];
+
         try {
-            $row = BookIngestService::ingestFile($user['id'], $file['tmp_name'], (string)$file['name']);
+            $row = BookIngestService::ingestFile($user['id'], $file['tmp_name'], (string)$file['name'], [
+                'visibility' => $visibility,
+                'tags' => is_array($rawTags) ? $rawTags : [],
+            ]);
+            if ($visibility === 'selected') {
+                self::persistInitialShares((int)$row['id'], (int)$user['id'], $shareUserIds, $shareGroupIds);
+            }
         } catch (\Throwable $e) {
             Http::error($e->getMessage(), 422);
         }
 
         $full = self::findAuthorizedBook((int)$row['id'], $user);
-        Http::json(['ok' => true, 'book' => self::formatBook($full, $user)], 201);
+        $meta = self::loadShareMetaForBooks([$full], $user)[(int)$full['id']] ?? null;
+        Http::json(['ok' => true, 'book' => self::formatBook($full, $user, $meta)], 201);
     }
 
     public static function createFromMarkdown(): never
@@ -113,15 +125,54 @@ final class BookController
         $body = Http::jsonBody();
         $markdown = (string)($body['markdown'] ?? '');
         $title = trim((string)($body['title'] ?? ''));
+        $visibility = (string)($body['visibility'] ?? Database::getSetting('default_upload_visibility', 'private'));
+        $rawTags = is_array($body['tags'] ?? null) ? $body['tags'] : [];
+        $shareUserIds = is_array($body['share_user_ids'] ?? null) ? $body['share_user_ids'] : [];
+        $shareGroupIds = is_array($body['share_group_ids'] ?? null) ? $body['share_group_ids'] : [];
 
         try {
-            $row = BookIngestService::ingestMarkdownText($user['id'], $markdown, $title !== '' ? $title : 'Neues Buch');
+            $row = BookIngestService::ingestMarkdownText($user['id'], $markdown, $title !== '' ? $title : 'Neues Buch', [
+                'visibility' => $visibility,
+                'tags' => $rawTags,
+            ]);
+            if ($visibility === 'selected') {
+                self::persistInitialShares((int)$row['id'], (int)$user['id'], $shareUserIds, $shareGroupIds);
+            }
         } catch (\Throwable $e) {
             Http::error($e->getMessage(), 422);
         }
 
         $full = self::findAuthorizedBook((int)$row['id'], $user);
-        Http::json(['ok' => true, 'book' => self::formatBook($full, $user)], 201);
+        $meta = self::loadShareMetaForBooks([$full], $user)[(int)$full['id']] ?? null;
+        Http::json(['ok' => true, 'book' => self::formatBook($full, $user, $meta)], 201);
+    }
+
+    public static function createKindle(): never
+    {
+        $user = Auth::requireUser();
+        if (!$user['can_upload'] && $user['role'] !== 'admin') {
+            Http::error('Du hast derzeit keine Berechtigung zum Anlegen neuer Bücher.', 403);
+        }
+
+        $body = Http::jsonBody();
+        if (empty($body['visibility'])) {
+            $body['visibility'] = Database::getSetting('default_upload_visibility', 'private');
+        }
+        $shareUserIds = is_array($body['share_user_ids'] ?? null) ? $body['share_user_ids'] : [];
+        $shareGroupIds = is_array($body['share_group_ids'] ?? null) ? $body['share_group_ids'] : [];
+
+        try {
+            $row = BookIngestService::createKindleCatalogBook($user['id'], $body);
+            if (($row['visibility'] ?? 'private') === 'selected') {
+                self::persistInitialShares((int)$row['id'], (int)$user['id'], $shareUserIds, $shareGroupIds);
+            }
+        } catch (\Throwable $e) {
+            Http::error($e->getMessage(), 422);
+        }
+
+        $full = self::findAuthorizedBook((int)$row['id'], $user);
+        $meta = self::loadShareMetaForBooks([$full], $user)[(int)$full['id']] ?? null;
+        Http::json(['ok' => true, 'book' => self::formatBook($full, $user, $meta)], 201);
     }
 
     public static function reupload(int $id): never
@@ -177,6 +228,17 @@ final class BookController
                 $fields[] = "{$col} = ?";
                 $params[] = $val;
             }
+        }
+
+        if (array_key_exists('external_asin', $body)) {
+            $rawAsin = trim((string)$body['external_asin']);
+            $asin = $rawAsin === '' ? '' : (BookIngestService::extractAsin($rawAsin) ?: mb_substr($rawAsin, 0, 32));
+            $fields[] = 'external_asin = ?';
+            $params[] = $asin;
+        }
+        if (array_key_exists('external_url', $body)) {
+            $fields[] = 'external_url = ?';
+            $params[] = BookIngestService::sanitizeExternalUrl((string)$body['external_url']);
         }
 
         if (array_key_exists('series_index', $body)) {
@@ -304,13 +366,19 @@ final class BookController
             Http::error('Keine Berechtigung.', 403);
         }
 
-        $stmt = Database::pdo()->prepare('SELECT user_id FROM book_shares WHERE book_id = ?');
+        $pdo = Database::pdo();
+        $stmt = $pdo->prepare('SELECT user_id FROM book_shares WHERE book_id = ?');
         $stmt->execute([$id]);
         $userIds = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+
+        $gStmt = $pdo->prepare('SELECT group_id FROM book_group_shares WHERE book_id = ?');
+        $gStmt->execute([$id]);
+        $groupIds = array_map('intval', $gStmt->fetchAll(\PDO::FETCH_COLUMN));
 
         Http::json([
             'visibility' => (string)$book['visibility'],
             'user_ids' => $userIds,
+            'group_ids' => $groupIds,
             'share_token' => !empty($book['share_token']) ? (string)$book['share_token'] : null,
         ]);
     }
@@ -364,13 +432,24 @@ final class BookController
             $pdo->prepare('UPDATE books SET visibility = ?, updated_at = ? WHERE id = ?')
                 ->execute([$visibility, Bootstrap::now(), $id]);
             $pdo->prepare('DELETE FROM book_shares WHERE book_id = ?')->execute([$id]);
+            $pdo->prepare('DELETE FROM book_group_shares WHERE book_id = ?')->execute([$id]);
 
-            if ($visibility === 'selected' && !empty($body['user_ids']) && is_array($body['user_ids'])) {
-                $ins = $pdo->prepare('INSERT INTO book_shares (book_id, user_id, created_at) VALUES (?, ?, ?)');
+            if ($visibility === 'selected') {
                 $now = Bootstrap::now();
-                foreach (array_unique(array_map('intval', $body['user_ids'])) as $targetId) {
-                    if ($targetId > 0 && $targetId !== (int)$book['owner_id']) {
-                        $ins->execute([$id, $targetId, $now]);
+                if (!empty($body['user_ids']) && is_array($body['user_ids'])) {
+                    $ins = $pdo->prepare('INSERT INTO book_shares (book_id, user_id, created_at) VALUES (?, ?, ?)');
+                    foreach (array_unique(array_map('intval', $body['user_ids'])) as $targetId) {
+                        if ($targetId > 0 && $targetId !== (int)$book['owner_id']) {
+                            $ins->execute([$id, $targetId, $now]);
+                        }
+                    }
+                }
+                if (!empty($body['group_ids']) && is_array($body['group_ids'])) {
+                    $gIns = $pdo->prepare('INSERT INTO book_group_shares (book_id, group_id, created_at) VALUES (?, ?, ?)');
+                    foreach (array_unique(array_map('intval', $body['group_ids'])) as $gid) {
+                        if ($gid > 0) {
+                            $gIns->execute([$id, $gid, $now]);
+                        }
                     }
                 }
             }
@@ -398,6 +477,9 @@ final class BookController
 
         $status = $existing ? (string)$existing['status'] : 'unread';
         $fav = $existing ? (int)$existing['is_favorite'] : 0;
+        $progress = $existing ? (float)$existing['progress'] : 0.0;
+        $maxProgress = $existing ? (float)$existing['max_progress'] : 0.0;
+        $lastReadAt = $existing ? ($existing['last_read_at'] ?? null) : null;
 
         if (isset($body['status']) && in_array($body['status'], ['unread', 'reading', 'finished'], true)) {
             $status = $body['status'];
@@ -405,18 +487,30 @@ final class BookController
         if (array_key_exists('is_favorite', $body)) {
             $fav = !empty($body['is_favorite']) ? 1 : 0;
         }
-
-        if ($existing) {
-            $pdo->prepare('UPDATE user_book_state SET status = ?, is_favorite = ?, updated_at = ? WHERE user_id = ? AND book_id = ?')
-                ->execute([$status, $fav, $now, $user['id'], $id]);
-        } else {
-            $pdo->prepare(
-                'INSERT INTO user_book_state (user_id, book_id, status, is_favorite, updated_at)
-                 VALUES (?, ?, ?, ?, ?)'
-            )->execute([$user['id'], $id, $status, $fav, $now]);
+        if (array_key_exists('progress', $body) && is_numeric($body['progress'])) {
+            $progress = max(0.0, min(1.0, (float)$body['progress']));
+            $maxProgress = max($maxProgress, $progress);
+            $lastReadAt = $now;
+            if (!isset($body['status'])) {
+                if ($progress >= 0.995) {
+                    $status = 'finished';
+                } elseif ($progress > 0.0) {
+                    $status = 'reading';
+                }
+            }
         }
 
-        Http::json(['ok' => true, 'status' => $status, 'is_favorite' => $fav === 1]);
+        if ($existing) {
+            $pdo->prepare('UPDATE user_book_state SET status = ?, is_favorite = ?, progress = ?, max_progress = ?, last_read_at = ?, updated_at = ? WHERE user_id = ? AND book_id = ?')
+                ->execute([$status, $fav, $progress, $maxProgress, $lastReadAt, $now, $user['id'], $id]);
+        } else {
+            $pdo->prepare(
+                'INSERT INTO user_book_state (user_id, book_id, status, is_favorite, progress, max_progress, last_read_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([$user['id'], $id, $status, $fav, $progress, $maxProgress, $lastReadAt, $now]);
+        }
+
+        Http::json(['ok' => true, 'status' => $status, 'is_favorite' => $fav === 1, 'progress' => $progress]);
     }
 
     public static function serveOriginalFile(int $id): never
@@ -434,6 +528,9 @@ final class BookController
 
     private static function serveOriginalFileForBook(array $book): never
     {
+        if (($book['format'] ?? '') === 'kindle') {
+            Http::error('Für Kindle-Katalog-Einträge ist keine lokale Buchdatei hinterlegt.', 422);
+        }
         $ext = $book['format'] === 'mdzip' ? 'zip' : (string)$book['format'];
         $path = Bootstrap::storagePath("books/{$book['uuid']}/original.{$ext}");
         $mime = match ($ext) {
@@ -538,15 +635,16 @@ final class BookController
         return $book;
     }
 
-    public static function formatBook(array $row, array $user): array
+    public static function formatBook(array $row, array $user, ?array $shareMeta = null): array
     {
         $id = (int)$row['id'];
+        $canEdit = Auth::canEditBook($user, $row);
         return [
             'id' => $id,
             'uuid' => (string)$row['uuid'],
             'owner_id' => (int)$row['owner_id'],
             'owner_name' => (string)($row['owner_name'] ?? ''),
-            'can_edit' => Auth::canEditBook($user, $row),
+            'can_edit' => $canEdit,
             'is_owner' => (int)$row['owner_id'] === (int)$user['id'],
             'format' => (string)$row['format'],
             'title' => (string)$row['title'],
@@ -560,9 +658,13 @@ final class BookController
             'published_year' => (string)$row['published_year'],
             'isbn' => (string)$row['isbn'],
             'tags' => json_decode((string)$row['tags_json'], true) ?: [],
+            'external_asin' => (string)($row['external_asin'] ?? ''),
+            'external_url' => (string)($row['external_url'] ?? ''),
             'visibility' => (string)$row['visibility'],
+            'share_user_count' => $canEdit && $shareMeta ? (int)($shareMeta['user_count'] ?? 0) : 0,
+            'share_group_names' => $canEdit && $shareMeta ? (array)($shareMeta['group_names'] ?? []) : [],
             'has_share_link' => !empty($row['share_token']),
-            'share_token' => (Auth::canEditBook($user, $row) && !empty($row['share_token'])) ? (string)$row['share_token'] : null,
+            'share_token' => ($canEdit && !empty($row['share_token'])) ? (string)$row['share_token'] : null,
             'cover_type' => (string)$row['cover_type'],
             'cover_preset' => (string)$row['cover_preset'],
             'cover_color' => (string)$row['cover_color'],
@@ -593,5 +695,289 @@ final class BookController
                 'reflection' => (string)($row['user_reflection'] ?? ''),
             ],
         ];
+    }
+
+    /**
+     * GET /api/tags – Liefert alle im sichtbaren Bestand verwendeten Tags mit Buchanzahl + Standard-Genres.
+     */
+    public static function listTags(): never
+    {
+        $user = Auth::requireUser();
+        $pdo = Database::pdo();
+        $accSql = Auth::accessibleBooksSql('b', ':adm', ':u1', ':u2', ':u3');
+        $stmt = $pdo->prepare("SELECT b.tags_json FROM books b WHERE {$accSql}");
+        $stmt->execute([
+            ':adm' => $user['role'] === 'admin' ? 1 : 0,
+            ':u1' => $user['id'],
+            ':u2' => $user['id'],
+            ':u3' => $user['id'],
+        ]);
+
+        $counts = [];
+        $displayNames = [];
+        $untagged = 0;
+
+        foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $rawJson) {
+            $tags = json_decode((string)$rawJson, true);
+            if (!is_array($tags) || $tags === []) {
+                $untagged++;
+                continue;
+            }
+            $seenInBook = [];
+            foreach ($tags as $t) {
+                $t = trim((string)$t);
+                if ($t === '') {
+                    continue;
+                }
+                $low = mb_strtolower($t);
+                if (isset($seenInBook[$low])) {
+                    continue;
+                }
+                $seenInBook[$low] = true;
+                if (!isset($displayNames[$low])) {
+                    $displayNames[$low] = $t;
+                    $counts[$low] = 0;
+                }
+                $counts[$low]++;
+            }
+            if ($seenInBook === []) {
+                $untagged++;
+            }
+        }
+
+        arsort($counts);
+        $tagList = [];
+        foreach ($counts as $low => $cnt) {
+            $tagList[] = ['name' => $displayNames[$low], 'count' => $cnt];
+        }
+
+        Http::json([
+            'tags' => $tagList,
+            'untagged_count' => $untagged,
+            'standard_categories' => TagService::STANDARD_CATEGORIES,
+        ]);
+    }
+
+    /**
+     * POST /api/books/auto-categorize – Vorschau oder Anwenden automatischer Tag-Vorschläge.
+     */
+    public static function autoCategorize(): never
+    {
+        $user = Auth::requireUser();
+        if (!$user['can_upload'] && $user['role'] !== 'admin') {
+            Http::error('Keine Berechtigung zum Kategorisieren von Büchern.', 403);
+        }
+
+        $body = Http::jsonBody();
+        $dryRun = !array_key_exists('dry_run', $body) || !empty($body['dry_run']);
+        $pdo = Database::pdo();
+
+        if (!$dryRun && !empty($body['assignments']) && is_array($body['assignments'])) {
+            $updated = 0;
+            $now = Bootstrap::now();
+            $pdo->beginTransaction();
+            try {
+                foreach ($body['assignments'] as $item) {
+                    if (!is_array($item) || empty($item['book_id'])) {
+                        continue;
+                    }
+                    $bid = (int)$item['book_id'];
+                    $stmt = $pdo->prepare('SELECT id, owner_id FROM books WHERE id = ?');
+                    $stmt->execute([$bid]);
+                    $b = $stmt->fetch();
+                    if (!$b || !Auth::canEditBook($user, $b)) {
+                        continue;
+                    }
+                    $clean = array_values(array_unique(array_filter(array_map(
+                        static fn($t): string => mb_substr(trim((string)$t), 0, 40),
+                        is_array($item['tags'] ?? null) ? $item['tags'] : []
+                    ))));
+                    $pdo->prepare('UPDATE books SET tags_json = ?, updated_at = ? WHERE id = ?')
+                        ->execute([json_encode(array_slice($clean, 0, 15), JSON_UNESCAPED_UNICODE), $now, $bid]);
+                    $updated++;
+                }
+                $pdo->commit();
+            } catch (\Throwable $e) {
+                $pdo->rollBack();
+                throw $e;
+            }
+            Http::json(['ok' => true, 'updated' => $updated]);
+        }
+
+        // Dry-Run / Vorschau berechnen
+        $scope = (string)($body['scope'] ?? 'untagged'); // untagged | all
+        $bookId = isset($body['book_id']) ? (int)$body['book_id'] : 0;
+
+        if ($bookId > 0) {
+            $b = self::findAuthorizedBook($bookId, $user);
+            if (!Auth::canEditBook($user, $b)) {
+                Http::error('Keine Berechtigung.', 403);
+            }
+            $rows = [$b];
+        } else {
+            if ($user['role'] === 'admin') {
+                $rows = $pdo->query('SELECT * FROM books ORDER BY title ASC')->fetchAll();
+            } else {
+                $st = $pdo->prepare('SELECT * FROM books WHERE owner_id = ? ORDER BY title ASC');
+                $st->execute([$user['id']]);
+                $rows = $st->fetchAll();
+            }
+        }
+
+        $suggestions = [];
+        foreach ($rows as $r) {
+            $current = json_decode((string)$r['tags_json'], true) ?: [];
+            if ($bookId === 0 && $scope === 'untagged' && $current !== []) {
+                continue;
+            }
+            $suggested = TagService::suggestTagsForBook($r);
+            $suggestions[] = [
+                'book_id' => (int)$r['id'],
+                'title' => (string)$r['title'],
+                'author' => (string)$r['author'],
+                'current_tags' => $current,
+                'suggested_tags' => $suggested,
+            ];
+        }
+
+        Http::json([
+            'ok' => true,
+            'suggestions' => $suggestions,
+            'standard_categories' => TagService::STANDARD_CATEGORIES,
+        ]);
+    }
+
+    /**
+     * POST /api/admin/tags/rename – Benennt ein Tag über alle Bücher um, führt zusammen oder entfernt es.
+     */
+    public static function renameTag(): never
+    {
+        Auth::requireAdmin();
+        $body = Http::jsonBody();
+        $from = trim((string)($body['from'] ?? ''));
+        $to = mb_substr(trim((string)($body['to'] ?? '')), 0, 40);
+
+        if ($from === '') {
+            Http::error('Bitte das zu ändernde Tag angeben.', 422);
+        }
+
+        $fromLow = mb_strtolower($from);
+        $pdo = Database::pdo();
+        $rows = $pdo->query('SELECT id, tags_json FROM books')->fetchAll();
+        $now = Bootstrap::now();
+        $changed = 0;
+
+        $pdo->beginTransaction();
+        try {
+            $upd = $pdo->prepare('UPDATE books SET tags_json = ?, updated_at = ? WHERE id = ?');
+            foreach ($rows as $r) {
+                $tags = json_decode((string)$r['tags_json'], true);
+                if (!is_array($tags) || $tags === []) {
+                    continue;
+                }
+                $hit = false;
+                $next = [];
+                $seen = [];
+                foreach ($tags as $t) {
+                    $tStr = trim((string)$t);
+                    if (mb_strtolower($tStr) === $fromLow) {
+                        $hit = true;
+                        if ($to !== '') {
+                            $tStr = $to;
+                        } else {
+                            continue;
+                        }
+                    }
+                    $low = mb_strtolower($tStr);
+                    if ($tStr !== '' && !isset($seen[$low])) {
+                        $seen[$low] = true;
+                        $next[] = $tStr;
+                    }
+                }
+                if ($hit) {
+                    $upd->execute([json_encode($next, JSON_UNESCAPED_UNICODE), $now, (int)$r['id']]);
+                    $changed++;
+                }
+            }
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+
+        Http::json(['ok' => true, 'updated_books' => $changed]);
+    }
+
+    private static function persistInitialShares(int $bookId, int $ownerId, array $userIds, array $groupIds): void
+    {
+        $pdo = Database::pdo();
+        $now = Bootstrap::now();
+        if ($userIds !== []) {
+            $ins = $pdo->prepare('INSERT OR IGNORE INTO book_shares (book_id, user_id, created_at) VALUES (?, ?, ?)');
+            if (Database::driver() === 'mysql') {
+                $ins = $pdo->prepare('INSERT IGNORE INTO book_shares (book_id, user_id, created_at) VALUES (?, ?, ?)');
+            }
+            foreach (array_unique(array_map('intval', $userIds)) as $uid) {
+                if ($uid > 0 && $uid !== $ownerId) {
+                    $ins->execute([$bookId, $uid, $now]);
+                }
+            }
+        }
+        if ($groupIds !== []) {
+            $gIns = $pdo->prepare('INSERT OR IGNORE INTO book_group_shares (book_id, group_id, created_at) VALUES (?, ?, ?)');
+            if (Database::driver() === 'mysql') {
+                $gIns = $pdo->prepare('INSERT IGNORE INTO book_group_shares (book_id, group_id, created_at) VALUES (?, ?, ?)');
+            }
+            foreach (array_unique(array_map('intval', $groupIds)) as $gid) {
+                if ($gid > 0) {
+                    $gIns->execute([$bookId, $gid, $now]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Lädt kompakte Freigabe-Infos (Anzahl Personen + Gruppennamen) für bearbeitbare Bücher.
+     * @param array<int, array<string, mixed>> $rows
+     * @return array<int, array{user_count: int, group_names: string[]}>
+     */
+    private static function loadShareMetaForBooks(array $rows, array $user): array
+    {
+        $ids = [];
+        foreach ($rows as $r) {
+            if (($r['visibility'] ?? 'private') === 'selected' && Auth::canEditBook($user, $r)) {
+                $ids[] = (int)$r['id'];
+            }
+        }
+        if ($ids === []) {
+            return [];
+        }
+
+        $pdo = Database::pdo();
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $meta = [];
+        foreach ($ids as $bid) {
+            $meta[$bid] = ['user_count' => 0, 'group_names' => []];
+        }
+
+        $uStmt = $pdo->prepare("SELECT book_id, COUNT(*) AS cnt FROM book_shares WHERE book_id IN ({$ph}) GROUP BY book_id");
+        $uStmt->execute($ids);
+        foreach ($uStmt->fetchAll() as $u) {
+            $meta[(int)$u['book_id']]['user_count'] = (int)$u['cnt'];
+        }
+
+        $gStmt = $pdo->prepare(
+            "SELECT bgs.book_id, rg.name
+             FROM book_group_shares bgs
+             JOIN reading_groups rg ON rg.id = bgs.group_id
+             WHERE bgs.book_id IN ({$ph})
+             ORDER BY rg.name ASC"
+        );
+        $gStmt->execute($ids);
+        foreach ($gStmt->fetchAll() as $g) {
+            $meta[(int)$g['book_id']]['group_names'][] = (string)$g['name'];
+        }
+
+        return $meta;
     }
 }

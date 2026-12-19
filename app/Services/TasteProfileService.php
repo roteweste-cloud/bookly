@@ -75,16 +75,14 @@ final class TasteProfileService
 
         // 3. Alle für den Nutzer zugänglichen Bücher (für Favoriten-Ranking & Empfehlungen)
         $isAdmin = ($user['role'] ?? 'reader') === 'admin' ? 1 : 0;
+        $accWhere = \Bookly\Auth::accessibleBooksSql('b', ':adm', ':u1', ':u2', ':u3');
         $booksStmt = $pdo->prepare(
             "SELECT b.*, s.status AS user_status, s.is_favorite AS user_favorite,
                     s.progress AS user_progress, s.last_read_at AS user_last_read_at,
                     (SELECT COUNT(*) FROM highlights h WHERE h.book_id = b.id AND h.user_id = :u_hl) AS hl_count
              FROM books b
              LEFT JOIN user_book_state s ON s.book_id = b.id AND s.user_id = :u_st
-             WHERE (:adm = 1 OR b.owner_id = :u1 OR b.visibility = 'all'
-                    OR (b.visibility = 'selected' AND EXISTS (
-                        SELECT 1 FROM book_shares bs WHERE bs.book_id = b.id AND bs.user_id = :u2
-                    )))"
+             WHERE {$accWhere}"
         );
         $booksStmt->execute([
             ':u_hl' => $uid,
@@ -92,6 +90,7 @@ final class TasteProfileService
             ':adm' => $isAdmin,
             ':u1' => $uid,
             ':u2' => $uid,
+            ':u3' => $uid,
         ]);
         $accessibleBooks = $booksStmt->fetchAll();
 

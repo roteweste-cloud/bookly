@@ -2,6 +2,7 @@ import { api, apiUrl, closeModal, esc, openModal, state, toast } from './api.js'
 import { bindTopbarEvents, navigate, renderTopbar } from './app.js';
 import { cacheBookForOffline, getOfflineBookIds, removeBookFromOffline } from './offline.js';
 import { openFeedbackModal } from './feedback.js';
+import { openKindleSendModal } from './kindle.js';
 
 let currentFilter = 'all';
 let currentSort = 'recent';
@@ -639,6 +640,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                                 ${book.format !== 'pdf' ? `<button class="btn btn-sm" id="btn-toggle-offline" type="button">${offlineBookIds.has(book.id) ? 'Offline ✓ (entfernen)' : 'Für Reise offline sichern'}</button>` : ''}
                                 ${canEdit ? `<button class="btn btn-sm" id="btn-jump-share" type="button">Link teilen</button>` : ''}
                                 <a class="btn btn-sm" href="${apiUrl(`/api/books/${book.id}/file?download=1`)}" target="_blank">Original laden</a>
+                                <button class="btn btn-sm" id="btn-send-kindle" type="button">An Kindle senden</button>
                                 ${canEdit ? `<button class="btn btn-danger btn-sm" id="btn-delete-book" style="margin-left:auto">Löschen</button>` : ''}
                             </div>
                         </div>
@@ -767,6 +769,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             }
 
             modal.querySelector('#btn-jump-share')?.addEventListener('click', () => switchTab('share'));
+            modal.querySelector('#btn-send-kindle')?.addEventListener('click', () => openKindleSendModal(book));
             modal.querySelector('#btn-book-feedback')?.addEventListener('click', () => {
                 closeModal();
                 openFeedbackModal(book, { onSaved: () => renderLibrary(container) });

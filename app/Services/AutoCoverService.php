@@ -27,6 +27,72 @@ final class AutoCoverService
         return $keys[$idx];
     }
 
+    /**
+     * Rendert ein 800×1200-JPEG-Cover (für Kindle/EPUB) – nur mit ext-gd und einer TrueType-Schrift.
+     * Gibt null zurück, wenn nicht möglich (EPUB enthält dann die typografische Titelseite).
+     */
+    public static function renderJpeg(array $book): ?string
+    {
+        if (!function_exists('imagecreatetruecolor') || !function_exists('imagettftext') || !function_exists('imagejpeg')) {
+            return null;
+        }
+        $font = null;
+        foreach ([
+            'C:/Windows/Fonts/georgia.ttf',
+            '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf',
+            '/usr/share/fonts/dejavu/DejaVuSerif.ttf',
+            '/usr/share/fonts/TTF/DejaVuSerif.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf',
+        ] as $candidate) {
+            if (is_file($candidate)) {
+                $font = $candidate;
+                break;
+            }
+        }
+        if ($font === null) {
+            return null;
+        }
+
+        $title = trim((string)($book['title'] ?? 'Ohne Titel'));
+        $author = trim((string)($book['author'] ?? ''));
+        $colorKey = (string)($book['cover_color'] ?? '');
+        if (!isset(self::PALETTES[$colorKey])) {
+            $colorKey = self::defaultColorForTitle($title . '|' . $author);
+        }
+        $p = self::PALETTES[$colorKey];
+        $rgb = static fn(string $hex): array => [hexdec(substr($hex, 1, 2)), hexdec(substr($hex, 3, 2)), hexdec(substr($hex, 5, 2))];
+
+        $w = 800;
+        $h = 1200;
+        $im = imagecreatetruecolor($w, $h);
+        [$r, $g, $b] = $rgb($p['bg']);
+        imagefill($im, 0, 0, imagecolorallocate($im, $r, $g, $b));
+        [$r, $g, $b] = $rgb($p['accent']);
+        $accent = imagecolorallocate($im, $r, $g, $b);
+        [$r, $g, $b] = $rgb($p['fg']);
+        $fg = imagecolorallocate($im, $r, $g, $b);
+        imagerectangle($im, 40, 40, $w - 41, $h - 41, $accent);
+
+        $lines = self::wrapText($title, 16, 5);
+        $y = 400;
+        foreach ($lines as $line) {
+            $box = imagettfbbox(54, 0, $font, $line);
+            $tw = abs($box[2] - $box[0]);
+            imagettftext($im, 54, 0, (int)(($w - $tw) / 2), $y, $fg, $font, $line);
+            $y += 82;
+        }
+        if ($author !== '') {
+            $box = imagettfbbox(30, 0, $font, $author);
+            $tw = abs($box[2] - $box[0]);
+            imagettftext($im, 30, 0, (int)(($w - $tw) / 2), 1040, $accent, $font, $author);
+        }
+        ob_start();
+        imagejpeg($im, null, 90);
+        $out = (string)ob_get_clean();
+        imagedestroy($im);
+        return $out !== '' ? $out : null;
+    }
+
     public static function renderSvg(array $book): string
     {
         $title = trim((string)($book['title'] ?? 'Ohne Titel'));

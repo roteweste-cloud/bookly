@@ -47,6 +47,51 @@ export async function renderAdmin(container) {
             </section>
 
             <section class="panel">
+                <h2>E-Mail-Versand (An Kindle senden)</h2>
+                ${(() => {
+                    const m = data.mail || {};
+                    return `
+                <form id="admin-mail-form">
+                    ${m.config_override ? '<div class="kindle-warn">Teile der Konfiguration kommen aus <code>config.php</code> und haben Vorrang.</div>' : ''}
+                    <div class="field-row">
+                        <div class="field"><label>Versandart</label>
+                            <select class="select" name="driver">
+                                <option value="disabled" ${m.driver === 'disabled' ? 'selected' : ''}>Deaktiviert (nur EPUB-Download)</option>
+                                <option value="smtp" ${m.driver === 'smtp' ? 'selected' : ''}>SMTP (empfohlen)</option>
+                                <option value="phpmail" ${m.driver === 'phpmail' ? 'selected' : ''}>PHP mail()</option>
+                            </select></div>
+                        <div class="field"><label>Absender-E-Mail (bei Amazon freigeben)</label><input class="input" type="email" name="from_email" value="${esc(m.from_email || '')}"></div>
+                    </div>
+                    <div class="field-row">
+                        <div class="field"><label>Absender-Name</label><input class="input" name="from_name" value="${esc(m.from_name || 'Bookly')}"></div>
+                        <div class="field"><label>Max. Anhang (MB)</label><input class="input" type="number" min="1" max="50" name="max_attachment_mb" value="${esc(m.max_attachment_mb || 25)}"></div>
+                    </div>
+                    <div class="field-row">
+                        <div class="field"><label>SMTP-Host</label><input class="input" name="smtp_host" value="${esc(m.smtp_host || '')}" placeholder="smtp.example.org"></div>
+                        <div class="field"><label>Port / Verschlüsselung</label>
+                            <div style="display:grid;grid-template-columns:1fr 1.4fr;gap:6px">
+                                <input class="input" type="number" name="smtp_port" value="${esc(m.smtp_port || 587)}">
+                                <select class="select" name="smtp_encryption">
+                                    <option value="tls" ${m.smtp_encryption === 'tls' ? 'selected' : ''}>STARTTLS (587)</option>
+                                    <option value="ssl" ${m.smtp_encryption === 'ssl' ? 'selected' : ''}>SSL/TLS (465)</option>
+                                    <option value="none" ${m.smtp_encryption === 'none' ? 'selected' : ''}>Keine</option>
+                                </select>
+                            </div></div>
+                    </div>
+                    <div class="field-row">
+                        <div class="field"><label>SMTP-Benutzername</label><input class="input" name="smtp_user" value="${esc(m.smtp_user || '')}" autocomplete="off"></div>
+                        <div class="field"><label>SMTP-Passwort ${m.has_password ? '(gespeichert – leer lassen zum Behalten)' : ''}</label><input class="input" type="password" name="smtp_pass" autocomplete="new-password"></div>
+                    </div>
+                    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+                        <button class="btn btn-primary btn-sm" type="submit">Mail-Einstellungen speichern</button>
+                        <input class="input" id="mail-test-to" type="email" placeholder="Test an …" style="max-width:240px">
+                        <button class="btn btn-sm" type="button" id="btn-mail-test">Test-E-Mail senden</button>
+                    </div>
+                </form>`;
+                })()}
+            </section>
+
+            <section class="panel">
                 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px">
                     <h2 style="margin:0">Einmal-Einladungslinks</h2>
                 </div>
@@ -153,6 +198,27 @@ export async function renderAdmin(container) {
             toast('Einstellungen gespeichert.');
             renderAdmin(container);
         } catch (err) { toast(err.message); }
+    });
+
+    main.querySelector('#admin-mail-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        try {
+            await api('/api/admin/mail', { method: 'PUT', body: Object.fromEntries(fd.entries()) });
+            toast('Mail-Einstellungen gespeichert.');
+            renderAdmin(container);
+        } catch (err) { toast(err.message, 5000); }
+    });
+    main.querySelector('#btn-mail-test').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+            const fd = new FormData(main.querySelector('#admin-mail-form'));
+            await api('/api/admin/mail', { method: 'PUT', body: Object.fromEntries(fd.entries()) });
+            const res = await api('/api/admin/mail/test', { method: 'POST', body: { to: main.querySelector('#mail-test-to').value } });
+            toast(`Test-E-Mail an ${res.to} gesendet.`);
+        } catch (err) { toast(err.message, 6000); }
+        btn.disabled = false;
     });
 
     main.querySelector('#admin-invite-form').addEventListener('submit', async (e) => {

@@ -33,6 +33,20 @@ return [
     // Maximale Upload-Größe in Bytes (Standard: 64 MB)
     'max_upload_bytes' => 64 * 1024 * 1024,
 
+    // Optionaler E-Mail-Override für „An Kindle senden“ (null = im Admin-Panel konfigurieren;
+    // gesetzte Werte haben Vorrang vor den Admin-Einstellungen)
+    'mail' => [
+        'driver' => null,            // 'smtp' | 'phpmail' | 'disabled'
+        'from_email' => null,        // z. B. 'bookly@lireo.de' (bei Amazon freigeben!)
+        'from_name' => null,
+        'smtp_host' => null,
+        'smtp_port' => null,         // 587 (STARTTLS) oder 465 (SSL)
+        'smtp_encryption' => null,   // 'tls' | 'ssl' | 'none'
+        'smtp_user' => null,
+        'smtp_pass' => null,
+        'max_attachment_mb' => null, // Standard: 25
+    ],
+
     // Debug-Modus (im Produktivbetrieb immer false lassen!)
     'debug' => false,
 ];

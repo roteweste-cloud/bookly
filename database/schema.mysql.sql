@@ -200,3 +200,21 @@ CREATE TABLE IF NOT EXISTS book_feedback (
     CONSTRAINT fk_fb_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT fk_fb_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+CREATE TABLE IF NOT EXISTS kindle_sends (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    book_id INT NOT NULL,
+    device_name VARCHAR(80) NOT NULL DEFAULT '',
+    target_email VARCHAR(190) NOT NULL,
+    sent_format VARCHAR(20) NOT NULL,
+    file_size BIGINT NOT NULL DEFAULT 0,
+    status VARCHAR(12) NOT NULL DEFAULT 'sent',
+    error_message VARCHAR(500) NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    INDEX idx_kindle_sends_user_book (user_id, book_id, created_at),
+    INDEX idx_kindle_sends_user_rate (user_id, created_at),
+    CONSTRAINT fk_ks_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_ks_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

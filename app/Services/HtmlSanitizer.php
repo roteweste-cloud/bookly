@@ -182,7 +182,7 @@ final class HtmlSanitizer
         if (str_starts_with($trimmed, '#')) {
             return true;
         }
-        if ($allowRelativeAsset && (str_starts_with($trimmed, '/') || str_starts_with($trimmed, 'api/'))) {
+        if ($allowRelativeAsset && (str_starts_with($trimmed, '/') || str_starts_with($trimmed, 'api/') || str_starts_with($trimmed, '__BOOKLY_ASSET__/'))) {
             return true;
         }
         if (preg_match('/^https?:\/\//i', $trimmed)) {

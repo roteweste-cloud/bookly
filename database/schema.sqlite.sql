@@ -205,3 +205,21 @@ CREATE TABLE IF NOT EXISTS book_feedback (
 );
 
 CREATE INDEX IF NOT EXISTS idx_book_feedback_user ON book_feedback(user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS kindle_sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    book_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    target_email TEXT NOT NULL,
+    sent_format TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'sent',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_book ON kindle_sends(user_id, book_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_rate ON kindle_sends(user_id, created_at);

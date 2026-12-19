@@ -222,5 +222,62 @@ $pdo->prepare(
 $teaser = JournalController::pickUpcomingChapterTeaser($aliceId);
 assertTrue($teaser !== null && $teaser['kind'] === 'teaser' && (int)$teaser['chapter_index'] === 1 && (str_contains($teaser['quote_exact'], 'Nebel') || str_contains($teaser['quote_exact'], 'Dorf')), 'Ausblick-Funke zieht spoilerarmes Zitat aus dem kommenden Kapitel');
 
+// 13. Kindle: Schema v6, ZipWriter, EpubBuilder, MailService
+assertTrue(in_array('kindle_sends', array_column($pdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name'), true), 'Tabelle kindle_sends existiert (Schema v6)');
+
+$zw = new \Bookly\Services\ZipWriter();
+$zw->addFile('mimetype', 'application/epub+zip', false);
+$zw->addFile('a/b.txt', str_repeat('Hallo Welt ', 200));
+$zwPath = "{$tmpStorage}/zw.zip";
+$zw->saveToFile($zwPath);
+$zwRaw = (string)file_get_contents($zwPath);
+assertTrue(substr($zwRaw, 0, 4) === "PK\x03\x04" && substr($zwRaw, 30, 8) === 'mimetype' && substr($zwRaw, 38, 20) === 'application/epub+zip', 'ZipWriter: mimetype zuerst & unkomprimiert');
+$zr = new ZipReader($zwPath);
+assertTrue($zr->get('a/b.txt') === str_repeat('Hallo Welt ', 200) && $zr->get('mimetype') === 'application/epub+zip', 'ZipWriter/ZipReader Roundtrip');
+
+// Buch mit Bild (MD-ZIP) → Kindle-EPUB
+$png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+$imgZip = "{$tmpStorage}/img-book.zip";
+buildTestZip($imgZip, [
+    'book.yaml' => "title: Kindle Test & Co\nauthor: Äöü Autor\nlanguage: de\n",
+    '01-eins.md' => "# Eins\n\nAbsatz mit Umlauten äöüß & Sonderzeichen.\n\n![Bild](bild.png)\n\nZeile<br>Umbruch\n",
+    '02-zwei.md' => "# Zwei\n\nZweites Kapitel.\n",
+    'bild.png' => $png,
+]);
+$imgBook = BookIngestService::ingestFile($aliceId, $imgZip, 'img-book.zip');
+$built = \Bookly\Services\EpubBuilder::build($imgBook);
+$epubOut = "{$tmpStorage}/built.epub";
+file_put_contents($epubOut, $built['bytes']);
+assertTrue(str_starts_with($built['bytes'], "PK\x03\x04") && substr($built['bytes'], 30, 8) === 'mimetype' && substr($built['bytes'], 38, 20) === 'application/epub+zip', 'EpubBuilder: mimetype ist erster, unkomprimierter Eintrag');
+$bz = new ZipReader($epubOut);
+$xmlOk = true;
+foreach ($bz->listFiles() as $f) {
+    if (preg_match('/\.(xhtml|opf|ncx|xml)$/', $f)) {
+        $d = new DOMDocument();
+        libxml_use_internal_errors(true);
+        if (!$d->loadXML((string)$bz->get($f))) { $xmlOk = false; echo "   XML defekt: {$f}\n"; }
+        libxml_clear_errors();
+    }
+}
+assertTrue($xmlOk, 'EpubBuilder: alle XHTML/OPF/NCX-Dateien sind wohlgeformtes XML');
+$opf = (string)$bz->get('OEBPS/content.opf');
+assertTrue(str_contains($opf, '<dc:title>Kindle Test &amp; Co</dc:title>') && str_contains($opf, 'Äöü Autor') && $bz->has('OEBPS/nav.xhtml') && $bz->has('OEBPS/toc.ncx'), 'EpubBuilder: OPF-Metadaten, nav.xhtml (EPUB3) und toc.ncx (EPUB2)');
+$imgFiles = array_filter($bz->listFiles(), static fn($f) => str_starts_with($f, 'OEBPS/images/'));
+$ch1 = (string)$bz->get('OEBPS/chapters/ch1.xhtml');
+assertTrue(count($imgFiles) === 1 && str_contains($ch1, 'src="../images/') && !str_contains($ch1, '/api/books/'), 'EpubBuilder: Bild eingebettet & API-Pfad umgeschrieben');
+assertTrue(str_contains($ch1, 'Umlauten äöüß &amp; Sonderzeichen') && str_contains($ch1, '<br/>'), 'EpubBuilder: UTF-8 & selbstschließende Tags korrekt');
+$reparsed = \Bookly\Services\EpubParser::parse($epubOut, 0);
+assertTrue($reparsed['meta']['title'] === 'Kindle Test & Co' && count($reparsed['chapters']) >= 2, 'EpubBuilder: erzeugtes EPUB lässt sich mit EpubParser wieder lesen');
+
+// MailService
+assertTrue(\Bookly\Services\MailService::decrypt(\Bookly\Services\MailService::encrypt('geheim-ä-123')) === 'geheim-ä-123', 'MailService: AES-256-GCM-Passwort Roundtrip');
+assertTrue(\Bookly\Services\MailService::isKindleAddress('Max_1234@kindle.com') && \Bookly\Services\MailService::isKindleAddress('x@free.kindle.com') && !\Bookly\Services\MailService::isKindleAddress('x@gmail.com') && !\Bookly\Services\MailService::isKindleAddress('x@evil-kindle.com'), 'MailService: nur Kindle-Domains erlaubt');
+$mimeCfg = ['from_email' => 'bookly@example.org', 'from_name' => 'Bookly Lesezimmer ä'];
+[$mh, $mb] = \Bookly\Services\MailService::buildMime($mimeCfg, 'x@kindle.com', 'Convert', 'Text', ['path' => $epubOut, 'name' => 'Buch äö.epub', 'mime' => 'application/epub+zip']);
+assertTrue(str_contains($mh, 'multipart/mixed') && str_contains($mh, '=?UTF-8?B?') && str_contains($mb, 'Content-Disposition: attachment') && str_contains($mb, "filename*=UTF-8''Buch%20%C3%A4%C3%B6.epub"), 'MailService: MIME multipart mit UTF-8-Header & Anhang');
+\Bookly\Services\MailService::saveSettings(['driver' => 'smtp', 'from_email' => 'bookly@example.org', 'smtp_host' => 'smtp.example.org', 'smtp_port' => 465, 'smtp_encryption' => 'ssl', 'smtp_user' => 'u', 'smtp_pass' => 'pw']);
+$pub = \Bookly\Services\MailService::getPublicConfig();
+assertTrue($pub['has_password'] === true && !array_key_exists('smtp_pass', $pub) && $pub['smtp_port'] === 465 && \Bookly\Services\MailService::isEnabled(), 'MailService: Einstellungen speichern, Passwort nie im Public-Config');
+
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

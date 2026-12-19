@@ -324,7 +324,48 @@ final class Database
             $pdo->exec('CREATE INDEX IF NOT EXISTS idx_book_feedback_user ON book_feedback(user_id, updated_at)');
             $pdo->exec('CREATE INDEX IF NOT EXISTS idx_highlights_book_chapter ON highlights(book_id, chapter_index)');
         }
-        self::setSetting('schema_version', '5');
+
+        // Migration v6: Versandhistorie für „An Kindle senden“
+        if (self::$driver === 'mysql') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS kindle_sends (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    book_id INT NOT NULL,
+                    device_name VARCHAR(80) NOT NULL DEFAULT '',
+                    target_email VARCHAR(190) NOT NULL,
+                    sent_format VARCHAR(20) NOT NULL,
+                    file_size BIGINT NOT NULL DEFAULT 0,
+                    status VARCHAR(12) NOT NULL DEFAULT 'sent',
+                    error_message VARCHAR(500) NOT NULL DEFAULT '',
+                    created_at DATETIME NOT NULL,
+                    INDEX idx_kindle_sends_user_book (user_id, book_id, created_at),
+                    INDEX idx_kindle_sends_user_rate (user_id, created_at),
+                    CONSTRAINT fk_ks_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_ks_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS kindle_sends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    book_id INTEGER NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    target_email TEXT NOT NULL,
+                    sent_format TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'sent',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_book ON kindle_sends(user_id, book_id, created_at)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_kindle_sends_user_rate ON kindle_sends(user_id, created_at)');
+        }
+        self::setSetting('schema_version', '6');
     }
 
     public static function getSetting(string $key, string $default = ''): string

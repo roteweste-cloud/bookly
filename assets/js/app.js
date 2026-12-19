@@ -6,6 +6,7 @@ import { renderCommonplaceBook, renderReadingJournal } from './commonplace.js';
 import { renderStyleProfile } from './style-profile.js';
 import { flushOfflineSyncQueue } from './offline.js';
 import { applyUiMode, getUiMode, nextUiMode, setUiMode, UI_MODE_META } from './theme.js';
+import { openKindleDevicesModal } from './kindle.js';
 
 const appEl = document.getElementById('app');
 
@@ -77,6 +78,9 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                             v${esc(appVersion)}
                         </button>
                     ` : ''}
+                    <button class="btn btn-ghost btn-sm topbar-desktop-only" id="btn-nav-kindle" title="Kindle-Adressen verwalten">
+                        Kindle
+                    </button>
                     <button class="btn btn-ghost btn-icon" id="btn-toggle-theme" title="Design: ${uiMode.label}" aria-label="Design: ${uiMode.label}">
                         ${uiMode.icon}
                     </button>
@@ -99,6 +103,7 @@ export function renderTopbar({ active = 'library', searchValue = '', onSearch = 
                                     App-Update prüfen (v${esc(appVersion)})
                                 </button>
                             ` : ''}
+                            <button class="topbar-more-item" id="btn-nav-kindle-m" type="button">Kindle-Geräte</button>
                             <button class="topbar-more-item topbar-more-danger" id="btn-logout-m" type="button">
                                 Abmelden (${esc(u.display_name)})
                             </button>
@@ -152,6 +157,8 @@ export function bindTopbarEvents({ active = 'library', onSearch = null, onAddBoo
     document.getElementById('btn-nav-style-m')?.addEventListener('click', doStyle);
     document.getElementById('btn-nav-admin')?.addEventListener('click', doAdmin);
     document.getElementById('btn-nav-admin-m')?.addEventListener('click', doAdmin);
+    document.getElementById('btn-nav-kindle')?.addEventListener('click', () => openKindleDevicesModal());
+    document.getElementById('btn-nav-kindle-m')?.addEventListener('click', () => openKindleDevicesModal());
     document.getElementById('btn-logout')?.addEventListener('click', doLogout);
     document.getElementById('btn-logout-m')?.addEventListener('click', doLogout);
 

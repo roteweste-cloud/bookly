@@ -60,7 +60,38 @@ final class AdminController
             ],
             'users' => $users,
             'invitations' => $invitations,
+            'mail' => \Bookly\Services\MailService::getPublicConfig(),
         ]);
+    }
+
+    public static function updateMailSettings(): never
+    {
+        Auth::requireAdmin();
+        try {
+            \Bookly\Services\MailService::saveSettings(Http::jsonBody());
+        } catch (\RuntimeException $e) {
+            Http::error($e->getMessage(), 422);
+        }
+        Http::json(['ok' => true, 'mail' => \Bookly\Services\MailService::getPublicConfig()]);
+    }
+
+    public static function testMail(): never
+    {
+        $admin = Auth::requireAdmin();
+        $body = Http::jsonBody();
+        $to = trim((string)($body['to'] ?? ''));
+        if ($to === '' && !empty($admin['email'])) {
+            $to = (string)$admin['email'];
+        }
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            Http::error('Bitte eine gültige Empfänger-Adresse für die Test-E-Mail angeben.', 422);
+        }
+        try {
+            \Bookly\Services\MailService::send($to, 'Bookly – Test-E-Mail', "Der E-Mail-Versand von Bookly funktioniert.\nAbsender: " . \Bookly\Services\MailService::getConfig()['from_email']);
+        } catch (\Throwable $e) {
+            Http::error($e->getMessage(), 502);
+        }
+        Http::json(['ok' => true, 'to' => $to]);
     }
 
     public static function updateSettings(): never

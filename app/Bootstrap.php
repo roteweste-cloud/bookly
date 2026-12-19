@@ -42,6 +42,17 @@ final class Bootstrap
             'taste_profile_dir' => null,
             'max_upload_bytes' => 64 * 1024 * 1024,
             'debug' => false,
+            'mail' => [
+                'driver' => null,
+                'from_email' => null,
+                'from_name' => null,
+                'smtp_host' => null,
+                'smtp_port' => null,
+                'smtp_encryption' => null,
+                'smtp_user' => null,
+                'smtp_pass' => null,
+                'max_attachment_mb' => null,
+            ],
         ];
 
         $configFile = self::$rootDir . '/config.php';

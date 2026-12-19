@@ -12,6 +12,7 @@ use Bookly\Controllers\AuthController;
 use Bookly\Controllers\BookController;
 use Bookly\Controllers\FeedbackController;
 use Bookly\Controllers\JournalController;
+use Bookly\Controllers\KindleController;
 use Bookly\Controllers\MetadataController;
 use Bookly\Controllers\ReaderController;
 
@@ -82,6 +83,30 @@ if (str_starts_with($path, '/api/')) {
         }
         if (preg_match('#^/api/admin/invitations/(\d+)$#', $path, $m) && $method === 'DELETE') {
             AdminController::deleteInvitation((int)$m[1]);
+        }
+
+        if ($path === '/api/admin/mail' && ($method === 'PUT' || $method === 'POST')) {
+            AdminController::updateMailSettings();
+        }
+        if ($path === '/api/admin/mail/test' && $method === 'POST') {
+            AdminController::testMail();
+        }
+
+        // --- Kindle ---
+        if ($path === '/api/kindle/config' && $method === 'GET') {
+            KindleController::config();
+        }
+        if ($path === '/api/kindle/devices' && ($method === 'PUT' || $method === 'POST')) {
+            KindleController::saveDevices();
+        }
+        if (preg_match('#^/api/books/(\d+)/export/epub$#', $path, $m) && $method === 'GET') {
+            KindleController::exportEpub((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/kindle/send$#', $path, $m) && $method === 'POST') {
+            KindleController::sendBook((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/kindle/history$#', $path, $m) && $method === 'GET') {
+            KindleController::history((int)$m[1]);
         }
 
         // --- Bücher & Bibliothek ---

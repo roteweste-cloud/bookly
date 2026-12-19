@@ -1189,3 +1189,15 @@ html[data-ui-theme="dark"] .hero-stage::before {
     .meta-result-card > div:last-child { grid-column: 1 / -1; flex-direction: row !important; justify-content: flex-end; }
     .preset-grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ---------- Kindle-Versand ---------- */
+.kindle-book { margin: 0 0 14px; }
+.kindle-muted { font-size: 13px; color: var(--ink-muted); }
+.kindle-warn { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--accent-soft); font-size: 13px; margin-bottom: 14px; }
+.kindle-help { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 13px; }
+.kindle-help summary { cursor: pointer; font-weight: 600; }
+.kindle-help ol { margin: 8px 0; padding-left: 20px; }
+.kindle-sender { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.kindle-sender code { padding: 4px 8px; border-radius: 6px; background: var(--bg-subtle); }
+.kindle-device-row { display: grid; grid-template-columns: 1fr 1.4fr auto auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+@media (max-width: 640px) { .kindle-device-row { grid-template-columns: 1fr; } }

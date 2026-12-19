@@ -9,8 +9,10 @@ use Bookly\Database;
 use Bookly\Http;
 use Bookly\Services\BookIngestService;
 use Bookly\Services\EpubBuilder;
+use Bookly\Services\ImageService;
 use Bookly\Services\KindleClippingsParser;
 use Bookly\Services\MailService;
+use Bookly\Services\TagService;
 
 final class KindleController
 {
@@ -409,6 +411,241 @@ final class KindleController
             'created_books' => $createdBooks,
             'imported_highlights' => $importedHighlights,
             'skipped_duplicates' => $skippedDuplicates,
+        ], 201);
+    }
+
+    /**
+     * POST /api/kindle/library/preview – Vorschau & Deduplizierung für den Amazon-Kindle-Bibliotheks-Sync.
+     */
+    public static function previewLibrarySync(): never
+    {
+        $user = Auth::requireUser();
+        $body = Http::jsonBody();
+        $rawBooks = $body['books'] ?? null;
+        if (!is_array($rawBooks) && isset($body['json']) && is_string($body['json'])) {
+            $decoded = json_decode($body['json'], true);
+            $rawBooks = is_array($decoded['books'] ?? null) ? $decoded['books'] : (is_array($decoded) ? $decoded : null);
+        }
+        if (!is_array($rawBooks) || $rawBooks === []) {
+            Http::error('Keine Amazon-Kindle-Bücher im Import gefunden.', 422);
+        }
+
+        $pdo = Database::pdo();
+        $accSql = Auth::accessibleBooksSql('b', ':adm', ':u1', ':u2', ':u3');
+        $bStmt = $pdo->prepare("SELECT b.id, b.title, b.author, b.format, b.external_asin, b.external_url, b.cover_type FROM books b WHERE {$accSql}");
+        $bStmt->execute([
+            ':adm' => $user['role'] === 'admin' ? 1 : 0,
+            ':u1' => $user['id'],
+            ':u2' => $user['id'],
+            ':u3' => $user['id'],
+        ]);
+        $existingBooks = $bStmt->fetchAll();
+
+        $byAsin = [];
+        $byKey = [];
+        foreach ($existingBooks as $eb) {
+            $asinKey = strtoupper(trim((string)($eb['external_asin'] ?? '')));
+            if ($asinKey !== '') {
+                $byAsin[$asinKey] = $eb;
+            }
+            $tk = KindleClippingsParser::normalizeKey((string)$eb['title']);
+            $ak = KindleClippingsParser::normalizeKey((string)$eb['author']);
+            if ($tk !== '') {
+                $byKey["{$tk}|{$ak}"] = $eb;
+            }
+        }
+
+        $seenAsins = [];
+        $items = [];
+        foreach (array_slice($rawBooks, 0, 1000) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $title = trim((string)($row['title'] ?? ''));
+            if ($title === '') {
+                continue;
+            }
+            $author = trim((string)($row['author'] ?? ''));
+            $rawAsin = trim((string)($row['asin'] ?? $row['external_asin'] ?? ''));
+            $rawUrl = trim((string)($row['url'] ?? $row['external_url'] ?? ''));
+            $asin = BookIngestService::extractAsin($rawAsin !== '' ? $rawAsin : $rawUrl);
+            if ($asin !== '') {
+                if (isset($seenAsins[$asin])) {
+                    continue;
+                }
+                $seenAsins[$asin] = true;
+            }
+            $readUrl = BookIngestService::normalizeKindleUrl($rawUrl, $asin);
+            $coverUrl = trim((string)($row['cover_url'] ?? $row['cover'] ?? ''));
+            if ($coverUrl !== '' && !preg_match('/^https?:\/\//i', $coverUrl)) {
+                $coverUrl = '';
+            }
+
+            $matched = ($asin !== '' && isset($byAsin[$asin])) ? $byAsin[$asin] : null;
+            if ($matched === null) {
+                $tk = KindleClippingsParser::normalizeKey($title);
+                $ak = KindleClippingsParser::normalizeKey($author);
+                $matched = $byKey["{$tk}|{$ak}"] ?? null;
+            }
+
+            $status = 'new';
+            if ($matched !== null) {
+                $needsAsin = $asin !== '' && trim((string)($matched['external_asin'] ?? '')) === '';
+                $needsCover = $coverUrl !== '' && ($matched['cover_type'] ?? 'auto') !== 'file';
+                $status = ($needsAsin || $needsCover) ? 'enrich' : 'exists';
+            }
+
+            $items[] = [
+                'asin' => $asin,
+                'title' => mb_substr($title, 0, 250),
+                'author' => mb_substr($author, 0, 250),
+                'cover_url' => mb_substr($coverUrl, 0, 500),
+                'read_url' => $readUrl,
+                'status' => $status,
+                'matched_book_id' => $matched ? (int)$matched['id'] : null,
+                'matched_book_title' => $matched ? (string)$matched['title'] : null,
+                'matched_format' => $matched ? (string)$matched['format'] : null,
+            ];
+        }
+
+        Http::json([
+            'ok' => true,
+            'can_create_books' => $user['role'] === 'admin' || $user['can_upload'],
+            'books' => $items,
+        ]);
+    }
+
+    /**
+     * POST /api/kindle/library/import – Importiert ausgewählte Amazon-Kindle-Bücher (dedupliziert per ASIN).
+     */
+    public static function importLibrarySync(): never
+    {
+        $user = Auth::requireUser();
+        if (!$user['can_upload'] && $user['role'] !== 'admin') {
+            Http::error('Du hast derzeit keine Berechtigung zum Anlegen neuer Bücher.', 403);
+        }
+
+        $body = Http::jsonBody();
+        $items = $body['books'] ?? null;
+        if (!is_array($items) || $items === []) {
+            Http::error('Keine Bücher zum Import ausgewählt.', 422);
+        }
+
+        $visibility = (string)($body['visibility'] ?? Database::getSetting('default_upload_visibility', 'private'));
+        if (!in_array($visibility, ['private', 'selected', 'all'], true)) {
+            $visibility = 'private';
+        }
+        $enrichExisting = !array_key_exists('enrich_existing', $body) || !empty($body['enrich_existing']);
+
+        $pdo = Database::pdo();
+        $now = Bootstrap::now();
+        $created = 0;
+        $enriched = 0;
+        $skipped = 0;
+
+        foreach (array_slice($items, 0, 500) as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $title = trim((string)($item['title'] ?? ''));
+            if ($title === '') {
+                continue;
+            }
+            $author = trim((string)($item['author'] ?? ''));
+            $asin = BookIngestService::extractAsin((string)($item['asin'] ?? $item['external_asin'] ?? $item['read_url'] ?? ''));
+            $readUrl = BookIngestService::normalizeKindleUrl((string)($item['read_url'] ?? $item['external_url'] ?? ''), $asin);
+            $coverUrl = trim((string)($item['cover_url'] ?? ''));
+
+            // Duplikatsprüfung über ASIN oder matched_book_id
+            $existing = null;
+            if ($asin !== '') {
+                $s = $pdo->prepare('SELECT * FROM books WHERE owner_id = ? AND UPPER(external_asin) = ? LIMIT 1');
+                $s->execute([$user['id'], strtoupper($asin)]);
+                $existing = $s->fetch() ?: null;
+            }
+            if ($existing === null && !empty($item['matched_book_id'])) {
+                $s = $pdo->prepare('SELECT * FROM books WHERE id = ? LIMIT 1');
+                $s->execute([(int)$item['matched_book_id']]);
+                $cand = $s->fetch() ?: null;
+                if ($cand && Auth::canEditBook($user, $cand)) {
+                    $existing = $cand;
+                }
+            }
+
+            if ($existing !== null) {
+                if (!$enrichExisting) {
+                    $skipped++;
+                    continue;
+                }
+                $updates = [];
+                $params = [];
+                if ($asin !== '' && trim((string)($existing['external_asin'] ?? '')) === '') {
+                    $updates[] = 'external_asin = ?';
+                    $params[] = $asin;
+                }
+                if ($readUrl !== '' && trim((string)($existing['external_url'] ?? '')) === '') {
+                    $updates[] = 'external_url = ?';
+                    $params[] = $readUrl;
+                }
+                if ($coverUrl !== '' && ($existing['cover_type'] ?? 'auto') !== 'file') {
+                    try {
+                        $rel = ImageService::saveCoverFromUrl((string)$existing['uuid'], $coverUrl);
+                        $updates[] = "cover_type = 'file'";
+                        $updates[] = 'cover_path = ?';
+                        $params[] = $rel;
+                    } catch (\Throwable) {
+                        // Cover-Download optional
+                    }
+                }
+                $curTags = json_decode((string)($existing['tags_json'] ?? '[]'), true);
+                $curTags = is_array($curTags) ? $curTags : [];
+                $nextTags = TagService::applySystemTags($curTags, [
+                    'format' => (string)$existing['format'],
+                    'author' => (string)$existing['author'],
+                    'external_asin' => $asin !== '' ? $asin : (string)($existing['external_asin'] ?? ''),
+                    'external_url' => $readUrl !== '' ? $readUrl : (string)($existing['external_url'] ?? ''),
+                ]);
+                if ($nextTags !== $curTags) {
+                    $updates[] = 'tags_json = ?';
+                    $params[] = json_encode($nextTags, JSON_UNESCAPED_UNICODE);
+                }
+                if ($updates !== []) {
+                    $updates[] = 'updated_at = ?';
+                    $params[] = $now;
+                    $params[] = (int)$existing['id'];
+                    $pdo->prepare('UPDATE books SET ' . implode(', ', $updates) . ' WHERE id = ?')->execute($params);
+                    $enriched++;
+                } else {
+                    $skipped++;
+                }
+                continue;
+            }
+
+            $suggested = TagService::suggestTagsForBook([
+                'title' => $title,
+                'author' => $author,
+                'format' => 'kindle',
+                'external_asin' => $asin,
+                'external_url' => $readUrl,
+            ]);
+
+            BookIngestService::createKindleCatalogBook($user['id'], [
+                'title' => $title,
+                'author' => $author,
+                'external_asin' => $asin,
+                'external_url' => $readUrl,
+                'cover_url' => $coverUrl,
+                'visibility' => $visibility,
+                'tags' => $suggested,
+            ]);
+            $created++;
+        }
+
+        Http::json([
+            'ok' => true,
+            'created' => $created,
+            'enriched' => $enriched,
+            'skipped' => $skipped,
         ], 201);
     }
 

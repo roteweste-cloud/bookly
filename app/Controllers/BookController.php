@@ -202,6 +202,38 @@ final class BookController
         Http::json(['ok' => true, 'result' => $res, 'book' => self::formatBook($updated, $user)]);
     }
 
+    /**
+     * POST /api/books/{id}/attach-file – Ergänzt ein Amazon-Kindle-Buch um eine E-Book-Datei (.epub, .md, .zip, .pdf).
+     */
+    public static function attachFile(int $id): never
+    {
+        $user = Auth::requireUser();
+        $book = self::findAuthorizedBook($id, $user);
+        if (!Auth::canEditBook($user, $book)) {
+            Http::error('Keine Berechtigung zum Bearbeiten dieses Buches.', 403);
+        }
+
+        if (empty($_FILES['file']) || !is_uploaded_file($_FILES['file']['tmp_name'])) {
+            Http::error('Bitte eine E-Book-Datei (.epub, .md, .zip oder .pdf) auswählen.', 422);
+        }
+
+        $file = $_FILES['file'];
+        $maxBytes = (int)(Bootstrap::$config['max_upload_bytes'] ?? (64 * 1024 * 1024));
+        if ((int)$file['size'] > $maxBytes) {
+            Http::error('Die Datei überschreitet die maximal zulässige Größe.', 413);
+        }
+
+        try {
+            $res = BookIngestService::attachFileToBook($book, $file['tmp_name'], (string)$file['name']);
+        } catch (\Throwable $e) {
+            Http::error($e->getMessage(), 422);
+        }
+
+        $updated = self::findAuthorizedBook($id, $user);
+        $meta = self::loadShareMetaForBooks([$updated], $user)[(int)$updated['id']] ?? null;
+        Http::json(['ok' => true, 'result' => $res, 'book' => self::formatBook($updated, $user, $meta)]);
+    }
+
     public static function update(int $id): never
     {
         $user = Auth::requireUser();
@@ -230,15 +262,17 @@ final class BookController
             }
         }
 
+        $newAsin = (string)($book['external_asin'] ?? '');
         if (array_key_exists('external_asin', $body)) {
             $rawAsin = trim((string)$body['external_asin']);
             $asin = $rawAsin === '' ? '' : (BookIngestService::extractAsin($rawAsin) ?: mb_substr($rawAsin, 0, 32));
+            $newAsin = $asin;
             $fields[] = 'external_asin = ?';
             $params[] = $asin;
         }
         if (array_key_exists('external_url', $body)) {
             $fields[] = 'external_url = ?';
-            $params[] = BookIngestService::sanitizeExternalUrl((string)$body['external_url']);
+            $params[] = BookIngestService::normalizeKindleUrl((string)$body['external_url'], $newAsin);
         }
 
         if (array_key_exists('series_index', $body)) {

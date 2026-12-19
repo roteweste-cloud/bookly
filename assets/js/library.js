@@ -2,7 +2,7 @@ import { api, apiUrl, closeModal, esc, openModal, state, toast } from './api.js'
 import { bindTopbarEvents, navigate, renderTopbar } from './app.js';
 import { cacheBookForOffline, getOfflineBookIds, removeBookFromOffline } from './offline.js';
 import { openFeedbackModal } from './feedback.js';
-import { openKindleSendModal } from './kindle.js';
+import { openKindleSendModal, openKindleLibrarySyncModal } from './kindle.js';
 
 let currentFilter = 'all';
 let currentSort = 'recent';
@@ -21,12 +21,29 @@ const STANDARD_CATEGORIES = [
     'Wissenschaft', 'Wirtschaft', 'Klassiker', 'Kurzgeschichten',
     'Liebesroman', 'Humor', 'Horror', 'Abenteuer', 'Reise',
     'Kinder & Jugend', 'Lyrik', 'Essay', 'Fachbuch', 'Ratgeber',
+    'Amazon', 'KI-generiert',
 ];
 
 function getKindleOpenUrl(b) {
-    if (b.external_url) return b.external_url;
-    if (b.external_asin) return `https://read.amazon.de/?asin=${encodeURIComponent(b.external_asin)}`;
+    const raw = String(b.external_url || '').trim();
+    const asin = String(b.external_asin || '').trim();
+    if (asin && (!raw || /^https?:\/\/(?:www\.)?amazon\.[a-z.]+\/(?:dp|gp\/product)\//i.test(raw) || raw.includes('/kp/embed'))) {
+        return `https://read.amazon.de/?asin=${encodeURIComponent(asin)}`;
+    }
+    if (raw) return raw;
+    if (asin) return `https://read.amazon.de/?asin=${encodeURIComponent(asin)}`;
     return '';
+}
+
+function isAmazonBook(b) {
+    return b.format === 'kindle'
+        || Boolean(b.external_asin)
+        || (Array.isArray(b.tags) && b.tags.some(t => String(t).trim().toLowerCase() === 'amazon'));
+}
+
+function isAiGeneratedBook(b) {
+    return /\bpatrick\s+jung\b/i.test(String(b.author || ''))
+        || (Array.isArray(b.tags) && b.tags.some(t => String(t).trim().toLowerCase() === 'ki-generiert'));
 }
 
 function collectLibraryTags(books) {
@@ -264,7 +281,7 @@ function paintLibraryBody(container) {
                     </div>
                     <div class="hero-actions">
                         ${heroBook.format === 'kindle' ? `
-                            ${getKindleOpenUrl(heroBook) ? `<a class="btn btn-primary" href="${esc(getKindleOpenUrl(heroBook))}" target="_blank" rel="noopener">Im Kindle öffnen ↗</a>` : `<button class="btn btn-primary" data-book-dossier="${heroBook.id}">Details & Link</button>`}
+                            ${getKindleOpenUrl(heroBook) ? `<a class="btn btn-primary" href="${esc(getKindleOpenUrl(heroBook))}" target="_blank" rel="noopener">${isStarted ? 'Weiterlesen (Amazon ↗)' : 'Jetzt aufschlagen (Amazon ↗)'}</a>` : `<button class="btn btn-primary" data-book-dossier="${heroBook.id}">Details &amp; Link</button>`}
                         ` : `
                             <button class="btn btn-primary" data-open-book="${heroBook.id}">
                                 ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
@@ -620,22 +637,11 @@ function paintLibraryBody(container) {
 function renderBookCard(b) {
     const pct = Math.round((b.state.progress || 0) * 100);
     const maxPct = Math.round(Math.max(b.state.max_progress || 0, b.state.progress || 0) * 100);
-    const fmtLabel = b.format === 'mdzip' ? 'MD·ZIP' : b.format.toUpperCase();
+    const fmtLabel = b.format === 'mdzip' ? 'MD·ZIP' : (b.format === 'kindle' ? 'AMAZON' : b.format.toUpperCase());
     const isFinished = b.state.status === 'finished';
     const timeShort = b.word_count ? formatReadingTime(b.word_count, 0) : '';
-
-    let visBadge = '';
-    if (b.can_edit) {
-        if (b.visibility === 'private' && !b.has_share_link) {
-            visBadge = '<span class="mini-badge mini-badge-private" title="Privat (nur für dich)">Privat</span>';
-        } else if (b.visibility === 'selected') {
-            const gNames = b.share_group_names || [];
-            const label = gNames.length > 0
-                ? gNames[0] + (gNames.length > 1 || b.share_user_count > 0 ? ' +' : '')
-                : (b.share_user_count > 0 ? `${b.share_user_count} Pers.` : 'Geteilt');
-            visBadge = `<span class="mini-badge mini-badge-shared" title="${esc(formatVisibility(b))}">${esc(label)}</span>`;
-        }
-    }
+    const isAmazon = isAmazonBook(b);
+    const isAi = isAiGeneratedBook(b);
 
     return `
         <article class="book-card">
@@ -647,9 +653,8 @@ function renderBookCard(b) {
                     <div class="book-card-badges">
                         ${b.state.is_favorite ? '<span class="mini-badge" title="Favorit">★</span>' : ''}
                         ${isFinished ? '<span class="mini-badge mini-badge-done" title="Beendet">✓</span>' : ''}
-                        ${b.format === 'kindle' ? '<span class="mini-badge mini-badge-kindle" title="Kindle-Katalog-Eintrag">Kindle</span>' : ''}
-                        ${b.has_share_link ? '<span class="mini-badge" title="Öffentlicher Link aktiv">Link</span>' : visBadge}
-                        ${b.series_index ? `<span class="mini-badge">#${esc(b.series_index)}</span>` : ''}
+                        ${isAmazon ? '<span class="mini-badge mini-badge-amazon" title="Amazon Kindle-Buch">Amazon</span>' : ''}
+                        ${isAi ? '<span class="mini-badge mini-badge-ai" title="KI-generierter Inhalt">KI</span>' : ''}
                     </div>
                 </div>
                 <div class="book-shelf-ledge" aria-hidden="true"></div>
@@ -736,8 +741,12 @@ function openAddBookModal(container) {
         </div>
 
         <div id="tab-kindle" style="display:none;margin-top:14px">
-            <div class="kindle-warn" style="margin-bottom:12px">
-                Für kopiergeschützte Amazon-Kindle-Bücher wird keine Datei hochgeladen. Das Buch steht mit Cover, Tags, Lesestatus &amp; Markierungen in deinem Regal und öffnet sich per Klick im Kindle Cloud Reader.
+            <div class="kindle-warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                <div>
+                    <strong>Ganze Amazon-Kindle-Bibliothek verknüpfen</strong><br>
+                    Übernehme alle deine gekauften Kindle-Bücher (inkl. Cover &amp; ASIN) mit einem Klick aus <code>read.amazon.de</code>.
+                </div>
+                <button class="btn btn-primary btn-sm" id="btn-open-amazon-sync" type="button">Amazon-Bibliothek synchronisieren</button>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
                 <input class="input" id="kindle-search-q" style="flex:1;min-width:160px" placeholder="Buchtitel oder ISBN suchen…">
@@ -915,6 +924,9 @@ function openAddBookModal(container) {
             });
 
             // Tab 3: Kindle / Externes Buch
+            modal.querySelector('#btn-open-amazon-sync')?.addEventListener('click', () => {
+                openKindleLibrarySyncModal(() => renderLibrary(container));
+            });
             const doKindleSearch = async () => {
                 const q = modal.querySelector('#kindle-search-q').value.trim();
                 const author = modal.querySelector('#kindle-search-author').value.trim();
@@ -1043,7 +1055,7 @@ function openAddBookModal(container) {
    ========================================================================== */
 function openBookDetailsModal(book, container, initialTab = 'overview') {
     const canEdit = book.can_edit;
-    const startTab = (canEdit && ['overview', 'meta', 'cover', 'share', 'reupload'].includes(initialTab)) ? initialTab : 'overview';
+    const startTab = (canEdit && ['overview', 'meta', 'cover', 'share', 'reupload', 'attach'].includes(initialTab)) ? initialTab : 'overview';
     openModal(`
         <div class="modal-header">
             <h2 class="modal-title">${esc(book.title)}</h2>
@@ -1056,6 +1068,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                 <button class="modal-tab" data-tab="cover">Cover & API-Suche</button>
                 <button class="modal-tab" data-tab="share">Teilen</button>
                 ${(book.format === 'md' || book.format === 'mdzip') ? '<button class="modal-tab" data-tab="reupload">Aktualisieren</button>' : ''}
+                ${book.format === 'kindle' ? '<button class="modal-tab" data-tab="attach">E-Book hochladen</button>' : ''}
             ` : ''}
         </div>
 
@@ -1095,13 +1108,14 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                             <div class="dossier-cover-cta">
                                 ${isKindle ? (kindleUrl ? `
                                     <a class="btn btn-primary" href="${esc(kindleUrl)}" target="_blank" rel="noopener" style="width:100%;text-align:center">
-                                        Im Kindle öffnen ↗
+                                        ${isStarted ? 'Weiterlesen (Amazon ↗)' : 'Jetzt aufschlagen (Amazon ↗)'}
                                     </a>
+                                    ${book.external_asin ? `<a class="btn btn-ghost btn-sm" href="kindle://book?action=open&amp;asin=${encodeURIComponent(book.external_asin)}" style="width:100%;text-align:center">In Kindle-App öffnen</a>` : ''}
                                 ` : `
                                     <button class="btn btn-primary" id="btn-kindle-add-link" type="button" style="width:100%">
-                                        Kindle-Link / ASIN ergänzen
+                                        Amazon ASIN / Link ergänzen
                                     </button>
-                                `) : `
+                                `) + (canEdit ? `<button class="btn btn-sm" id="btn-jump-attach" type="button" style="width:100%">+ E-Book für Bookly hochladen</button>` : '') : `
                                     <button class="btn btn-primary" id="btn-open-now" style="width:100%">
                                         ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
                                     </button>
@@ -1110,6 +1124,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                                             » Weitester Stand (${maxPct} %)
                                         </button>
                                     ` : ''}
+                                    ${kindleUrl ? `<a class="btn btn-ghost btn-sm" href="${esc(kindleUrl)}" target="_blank" rel="noopener" style="width:100%;text-align:center">Bei Amazon öffnen ↗</a>` : ''}
                                 `}
                             </div>
                         </div>
@@ -1315,6 +1330,15 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             <input type="file" id="reupload-file" accept=".md,.markdown,.txt,.zip" class="input" style="margin-bottom:12px">
             <button class="btn btn-primary btn-sm" id="btn-do-reupload" type="button">Datei aktualisieren</button>
         </div>
+
+        <div id="tab-attach" style="display:none">
+            <p style="font-size:14px;color:var(--ink-muted);margin-top:0">
+                Ergänze dieses Amazon-Buch um eine eigene E-Book-Datei (<code>.epub</code>, <code>.md</code>, <code>.zip</code> oder <code>.pdf</code>), um es direkt im Bookly-Reader zu lesen. Alle Metadaten, Cover, Tags, Markierungen und dein Amazon-Link bleiben erhalten.
+            </p>
+            <input type="file" id="attach-book-file" accept=".epub,.md,.markdown,.txt,.zip,.pdf" class="input" style="margin-bottom:12px">
+            <button class="btn btn-primary btn-sm" id="btn-do-attach" type="button">E-Book-Datei hochladen &amp; verknüpfen</button>
+            <p id="attach-status" class="kindle-muted" style="margin-top:10px"></p>
+        </div>
         ` : ''}
     `, {
         wide: true,
@@ -1324,7 +1348,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             // Tabs umschalten
             const switchTab = (tabName) => {
                 modal.querySelectorAll('.modal-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
-                ['overview', 'meta', 'cover', 'share', 'reupload'].forEach(name => {
+                ['overview', 'meta', 'cover', 'share', 'reupload', 'attach'].forEach(name => {
                     const el = modal.querySelector(`#tab-${name}`);
                     if (el) el.style.display = tabName === name ? 'block' : 'none';
                 });
@@ -1335,6 +1359,27 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             }
 
             modal.querySelector('#btn-jump-share')?.addEventListener('click', () => switchTab('share'));
+            modal.querySelector('#btn-jump-attach')?.addEventListener('click', () => switchTab('attach'));
+            modal.querySelector('#btn-do-attach')?.addEventListener('click', async (e) => {
+                const f = modal.querySelector('#attach-book-file')?.files?.[0];
+                if (!f) { toast('Bitte zuerst eine E-Book-Datei auswählen.'); return; }
+                const btn = e.currentTarget;
+                const st = modal.querySelector('#attach-status');
+                btn.disabled = true;
+                if (st) st.textContent = `„${f.name}“ wird verarbeitet…`;
+                const fd = new FormData();
+                fd.append('file', f);
+                try {
+                    const res = await api(`/api/books/${book.id}/attach-file`, { method: 'POST', body: fd, isFormData: true });
+                    toast(`E-Book verknüpft – „${res.book.title}“ ist jetzt direkt in Bookly lesbar.`);
+                    closeModal();
+                    await renderLibrary(container);
+                } catch (err) {
+                    if (st) st.textContent = err.message;
+                    toast(err.message, 5000);
+                    btn.disabled = false;
+                }
+            });
             modal.querySelector('#btn-send-kindle')?.addEventListener('click', () => openKindleSendModal(book));
             modal.querySelector('#btn-book-feedback')?.addEventListener('click', () => {
                 closeModal();

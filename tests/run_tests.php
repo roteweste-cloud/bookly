@@ -368,5 +368,53 @@ $suggested = \Bookly\Services\TagService::suggestTagsForBook([
 ]);
 assertTrue(in_array('Krimi', $suggested, true), 'TagService schlägt passende Kategorie anhand von Titel & Beschreibung vor');
 
+// 20. EPUB-3-Cover-Fix, System-Tags (Amazon & KI-generiert) & E-Book-Nachrüstung für Amazon-Bücher
+assertTrue(in_array('Amazon', $kindleTags, true), 'Kindle-Katalog-Buch erhält automatisch das Tag Amazon');
+
+$aiBook = BookIngestService::ingestMarkdownText($aliceId, "---\ntitle: Mein KI-Roman\nauthor: Patrick Jung\n---\n\n# Kapitel 1\n\nEin Satz über die Zukunft.\n");
+$aiTags = json_decode((string)$aiBook['tags_json'], true);
+assertTrue(in_array('KI-generiert', $aiTags, true), 'Buch von Autor Patrick Jung erhält automatisch das Tag KI-generiert');
+
+// Cover an aiBook anhängen und EPUB-3-Konformität inkl. cover.xhtml CSS-Pfad prüfen
+$coverRel = \Bookly\Services\ImageService::saveCoverBytes((string)$aiBook['uuid'], $png);
+$pdo->prepare("UPDATE books SET cover_type = 'file', cover_path = ? WHERE id = ?")->execute([$coverRel, (int)$aiBook['id']]);
+$aiBookWithCover = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$aiBook['id'])->fetch();
+$builtCov = \Bookly\Services\EpubBuilder::build($aiBookWithCover);
+$covEpubPath = "{$tmpStorage}/cov.epub";
+file_put_contents($covEpubPath, $builtCov['bytes']);
+$cz = new ZipReader($covEpubPath);
+$covXhtml = (string)$cz->get('OEBPS/cover.xhtml');
+$covOpf = (string)$cz->get('OEBPS/content.opf');
+$covNav = (string)$cz->get('OEBPS/nav.xhtml');
+assertTrue(
+    str_contains($covXhtml, 'href="styles/kindle.css"')
+        && !str_contains($covOpf, 'opf:role=')
+        && str_contains($covOpf, 'property="role"')
+        && str_contains($covNav, '<!DOCTYPE html>')
+        && str_contains($covNav, 'epub:type="landmarks"'),
+    'EpubBuilder: cover.xhtml nutzt styles/kindle.css & EPUB-3-OPF/NAV sind standardkonform'
+);
+
+// Amazon-Produkt-URL Normalisierung auf Kindle Cloud Reader (volles Buch)
+assertTrue(
+    BookIngestService::normalizeKindleUrl('https://www.amazon.de/dp/B08XYZ1234/ref=sr_1_1') === 'https://read.amazon.de/?asin=B08XYZ1234',
+    'Amazon-Produkt-URL wird automatisch auf read.amazon.de/?asin=... normalisiert'
+);
+
+// Nachträgliches Hochladen einer E-Book-Datei zu einem bestehenden Amazon-Kindle-Buch
+$pdo->prepare("INSERT INTO highlights (uuid, user_id, book_id, chapter_index, start_offset, end_offset, quote_exact, quote_prefix, quote_suffix, color, note, created_at, updated_at) VALUES (?, ?, ?, 0, 0, 0, ?, '', 'Kindle', 'sand', 'Lieblingssatz', ?, ?)")
+    ->execute([Bootstrap::uuid(), $aliceId, (int)$kindleBook['id'], 'Sauberer Buchtext.', $now, $now]);
+$attachRes = BookIngestService::attachFileToBook($kindleBook, $epubPath, 'der-schatten-des-windes.epub');
+$upgradedKindle = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$kindleBook['id'])->fetch();
+assertTrue(
+    $attachRes['format'] === 'epub'
+        && $upgradedKindle['format'] === 'epub'
+        && $upgradedKindle['external_asin'] === 'B004L9LH8S'
+        && str_contains((string)$upgradedKindle['external_url'], 'read.amazon.de/?asin=B004L9LH8S')
+        && (int)$upgradedKindle['chapter_count'] >= 1
+        && $attachRes['reanchored_highlights'] === 1,
+    'attachFileToBook rüstet Amazon-Buch mit EPUB auf, erhält ASIN/URL/Metadaten & verankert Kindle-Markierungen'
+);
+
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

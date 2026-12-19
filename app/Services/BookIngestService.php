@@ -116,10 +116,7 @@ final class BookIngestService
         $rawUrl = trim((string)($data['external_url'] ?? ''));
 
         $asin = self::extractAsin($rawAsin !== '' ? $rawAsin : $rawUrl);
-        $externalUrl = self::sanitizeExternalUrl($rawUrl);
-        if ($externalUrl === '' && $asin !== '') {
-            $externalUrl = 'https://read.amazon.de/?asin=' . rawurlencode($asin);
-        }
+        $externalUrl = self::normalizeKindleUrl($rawUrl, $asin);
 
         $uuid = Bootstrap::uuid();
         $coverData = null;
@@ -204,6 +201,120 @@ final class BookIngestService
             return mb_substr($url, 0, 500);
         }
         return '';
+    }
+
+    public static function normalizeKindleUrl(string $rawUrl, string $asin = ''): string
+    {
+        $clean = self::sanitizeExternalUrl($rawUrl);
+        $effectiveAsin = $asin !== '' ? $asin : self::extractAsin($clean);
+        // Amazon-Produkt- oder Embed-URLs automatisch auf den Kindle Cloud Reader (volles Buch) umbiegen
+        if ($effectiveAsin !== '' && ($clean === '' || preg_match('#^https?://(?:www\.)?amazon\.[a-z.]+/(?:dp|gp/product)/#i', $clean) || str_contains($clean, '/kp/embed'))) {
+            return 'https://read.amazon.de/?asin=' . rawurlencode($effectiveAsin);
+        }
+        return $clean;
+    }
+
+    /**
+     * Ergänzt ein bestehendes Amazon-Kindle-Buch um eine echte E-Book-Datei (.epub, .md, .zip, .pdf),
+     * sodass es direkt im Bookly-Reader gelesen werden kann – unter Erhalt von Metadaten, Cover,
+     * Tags, Freigaben, Lesestatus, Markierungen sowie external_asin & external_url.
+     */
+    public static function attachFileToBook(array $book, string $tmpPath, string $originalFilename): array
+    {
+        $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
+        if (!in_array($ext, ['md', 'markdown', 'txt', 'epub', 'zip', 'pdf'], true)) {
+            throw new RuntimeException('Nicht unterstütztes Dateiformat. Erlaubt sind .epub, .md, .zip (Markdown-Buch) und .pdf.');
+        }
+
+        $bytes = file_get_contents($tmpPath);
+        if ($bytes === false || $bytes === '') {
+            throw new RuntimeException('Die hochgeladene Datei ist leer.');
+        }
+
+        $format = match ($ext) {
+            'epub' => 'epub',
+            'zip' => 'mdzip',
+            'pdf' => 'pdf',
+            default => 'md',
+        };
+
+        if ($format === 'pdf' && !str_starts_with($bytes, '%PDF-')) {
+            throw new RuntimeException('Die Datei ist keine gültige PDF-Datei.');
+        }
+        if (($format === 'epub' || $format === 'mdzip') && !str_starts_with($bytes, "PK\x03\x04")) {
+            throw new RuntimeException('Die Datei ist kein gültiges ZIP-/EPUB-Archiv.');
+        }
+
+        $uuid = (string)$book['uuid'];
+        $bookId = (int)$book['id'];
+        $bookDir = Bootstrap::storagePath("books/{$uuid}");
+        @mkdir("{$bookDir}/chapters", 0750, true);
+        @mkdir("{$bookDir}/assets", 0750, true);
+
+        $origExt = $format === 'md' ? 'md' : ($format === 'mdzip' ? 'zip' : $format);
+        $origPath = "{$bookDir}/original.{$origExt}";
+        file_put_contents($origPath, $bytes);
+
+        $fallbackTitle = trim((string)$book['title']) ?: 'Unbenanntes Buch';
+        $parsed = match ($format) {
+            'md' => self::processMarkdown($bytes, $fallbackTitle),
+            'mdzip' => self::processMarkdownZip($origPath, $fallbackTitle),
+            'epub' => self::processEpub($origPath, $fallbackTitle),
+            'pdf' => self::processPdf($origPath, $fallbackTitle),
+        };
+
+        foreach (glob("{$bookDir}/chapters/*.html") ?: [] as $f) {
+            @unlink($f);
+        }
+
+        $stats = ['chapter_count' => 0, 'word_count' => 0, 'char_count' => 0];
+        if ($format !== 'pdf') {
+            $stats = self::writeChaptersAndAssets($bookDir, $bookId, $parsed['chapters'], $parsed['assets']);
+        }
+
+        $pdo = Database::pdo();
+        $now = Bootstrap::now();
+
+        // Cover nur übernehmen, wenn das Buch bisher kein eigenes Bild-Cover hatte
+        $coverType = (string)($book['cover_type'] ?? 'auto');
+        $coverPath = (string)($book['cover_path'] ?? '');
+        if ($coverType !== 'file' && !empty($parsed['cover_data'])) {
+            try {
+                $coverPath = ImageService::saveCoverBytes($uuid, (string)$parsed['cover_data']);
+                $coverType = 'file';
+            } catch (\Throwable) {
+                // Bestehendes Auto-Cover behalten
+            }
+        }
+
+        $pdo->prepare(
+            'UPDATE books
+             SET format = ?, cover_type = ?, cover_path = ?,
+                 chapter_count = ?, word_count = ?, char_count = ?,
+                 file_size = ?, original_filename = ?, content_hash = ?, updated_at = ?
+             WHERE id = ?'
+        )->execute([
+            $format,
+            $coverType,
+            $coverPath,
+            $stats['chapter_count'],
+            $stats['word_count'],
+            $stats['char_count'],
+            strlen($bytes),
+            mb_substr($originalFilename, 0, 250),
+            hash('sha256', $bytes),
+            $now,
+            $bookId,
+        ]);
+
+        $reanchored = $format !== 'pdf' ? self::reanchorHighlights($bookId, $parsed['chapters']) : 0;
+
+        return [
+            'format' => $format,
+            'chapter_count' => $stats['chapter_count'],
+            'word_count' => $stats['word_count'],
+            'reanchored_highlights' => $reanchored,
+        ];
     }
 
     /**
@@ -327,6 +438,12 @@ final class BookIngestService
             $rawTags = array_merge($rawTags, $options['tags']);
         }
         $tags = TagService::normalizeTags($rawTags);
+        $tags = TagService::applySystemTags($tags, [
+            'format' => $format,
+            'author' => $author,
+            'external_asin' => $externalAsin,
+            'external_url' => $externalUrl,
+        ]);
 
         $now = Bootstrap::now();
         $pdo = Database::pdo();

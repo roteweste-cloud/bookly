@@ -36,6 +36,8 @@ final class TagService
         'Essay',
         'Fachbuch',
         'Ratgeber',
+        'Amazon',
+        'KI-generiert',
     ];
 
     /** @var array<string, string> Mapping englischer/verlagsüblicher Rohtags auf saubere Kategorien */
@@ -273,6 +275,15 @@ final class TagService
         'gesundheit' => 'Ratgeber',
         'kochen' => 'Ratgeber',
         'cooking' => 'Ratgeber',
+
+        // Amazon & KI
+        'amazon' => 'Amazon',
+        'amazon kindle' => 'Amazon',
+        'kindle' => 'Amazon',
+        'ki' => 'KI-generiert',
+        'ki-generiert' => 'KI-generiert',
+        'ai' => 'KI-generiert',
+        'ai-generated' => 'KI-generiert',
     ];
 
     /** @var string[] Generische Rausch-Tags, die entfernt werden */
@@ -280,7 +291,7 @@ final class TagService
         'general', 'fiction', 'books', 'buch', 'bücher', 'ebook', 'e-book', 'e-books',
         'ebooks', 'german', 'deutsch', 'english', 'englisch', 'non-classifiable',
         'miscellaneous', 'other', 'sonstiges', 'literatur & fiktion', 'literature',
-        'bestseller', 'neuerscheinung', 'kindle', 'epub', 'pdf', 'reading',
+        'bestseller', 'neuerscheinung', 'epub', 'pdf', 'reading',
     ];
 
     /** @var array<string, string[]> Stichwörter für automatische Vorschläge aus Titel/Beschreibung */
@@ -457,7 +468,56 @@ final class TagService
             }
         }
 
-        return array_slice($out, 0, 8);
+        $out = self::applySystemTags($out, $book);
+        return array_slice($out, 0, 10);
+    }
+
+    /**
+     * Prüft, ob der Autor als KI-Inhalt-Autor gilt (z. B. Patrick Jung).
+     */
+    public static function isAiAuthor(string $author): bool
+    {
+        return (bool)preg_match('/\bpatrick\s+jung\b/iu', $author);
+    }
+
+    /**
+     * Ergänzt automatische System-Tags:
+     * - 'Amazon' für Kindle-Katalog-Bücher oder Bücher mit Amazon-ASIN
+     * - 'KI-generiert' für Bücher von Patrick Jung
+     * @param string[] $tags
+     * @param array<string, mixed> $bookContext
+     * @return string[]
+     */
+    public static function applySystemTags(array $tags, array $bookContext): array
+    {
+        $out = [];
+        $seen = [];
+        foreach ($tags as $t) {
+            $s = trim((string)$t);
+            if ($s === '') {
+                continue;
+            }
+            $low = mb_strtolower($s);
+            if (!isset($seen[$low])) {
+                $seen[$low] = true;
+                $out[] = $s;
+            }
+        }
+
+        $isAmazon = (($bookContext['format'] ?? '') === 'kindle')
+            || trim((string)($bookContext['external_asin'] ?? '')) !== ''
+            || (bool)preg_match('/amazon\.[a-z.]+\//i', (string)($bookContext['external_url'] ?? ''));
+        if ($isAmazon && !isset($seen['amazon'])) {
+            $seen['amazon'] = true;
+            $out[] = 'Amazon';
+        }
+
+        if (self::isAiAuthor((string)($bookContext['author'] ?? '')) && !isset($seen['ki-generiert'])) {
+            $seen['ki-generiert'] = true;
+            $out[] = 'KI-generiert';
+        }
+
+        return array_slice($out, 0, 15);
     }
 
     /**

@@ -469,6 +469,24 @@ final class Database
         }
 
         self::setSetting('schema_version', '7');
+
+        // Migration v8: Automatische System-Tags ('Amazon' für Kindle-Bücher, 'KI-generiert' für Patrick Jung)
+        if ((int)self::getSetting('schema_version_applied', '0') < 8) {
+            $rows = $pdo->query('SELECT id, format, author, external_asin, external_url, tags_json FROM books')->fetchAll();
+            $upd = $pdo->prepare('UPDATE books SET tags_json = ? WHERE id = ?');
+            foreach ($rows as $r) {
+                $existing = json_decode((string)($r['tags_json'] ?? '[]'), true);
+                if (!is_array($existing)) {
+                    $existing = [];
+                }
+                $next = \Bookly\Services\TagService::applySystemTags($existing, $r);
+                if ($next !== $existing) {
+                    $upd->execute([json_encode($next, JSON_UNESCAPED_UNICODE), (int)$r['id']]);
+                }
+            }
+            self::setSetting('schema_version_applied', '8');
+            self::setSetting('schema_version', '8');
+        }
     }
 
     private static function hasColumn(PDO $pdo, string $table, string $column): bool

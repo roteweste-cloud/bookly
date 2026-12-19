@@ -1417,3 +1417,15 @@ html[data-ui-theme="dark"] .hero-stage::before {
         right: auto;
     }
 }
+
+/* ---------- Amazon / KI Badges & Amazon-Sync ---------- */
+.mini-badge-amazon { background: #1E3A5F; color: #F5F1E8; }
+.mini-badge-ai { background: #6D3B6E; color: #F8F3FA; }
+.kindle-sync-steps { display: flex; flex-direction: column; gap: 12px; }
+.kindle-sync-step { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 13.5px; }
+.kindle-step-num { width: 24px; height: 24px; border-radius: 999px; background: var(--accent); color: #FAF7F1; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex-shrink: 0; }
+.kindle-bookmarklet-btn { cursor: grab; }
+.kindle-sync-list { max-height: 280px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.kindle-sync-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 13px; }
+.kindle-sync-row:last-child { border-bottom: none; }
+.kindle-sync-thumb { width: 28px; height: 42px; object-fit: cover; border-radius: 3px; background: var(--bg-subtle); flex-shrink: 0; }

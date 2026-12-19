@@ -123,6 +123,12 @@ if (str_starts_with($path, '/api/')) {
         if ($path === '/api/kindle/clippings/import' && $method === 'POST') {
             KindleController::importClippings();
         }
+        if ($path === '/api/kindle/library/preview' && $method === 'POST') {
+            KindleController::previewLibrarySync();
+        }
+        if ($path === '/api/kindle/library/import' && $method === 'POST') {
+            KindleController::importLibrarySync();
+        }
         if (preg_match('#^/api/books/(\d+)/export/epub$#', $path, $m) && $method === 'GET') {
             KindleController::exportEpub((int)$m[1]);
         }
@@ -166,6 +172,9 @@ if (str_starts_with($path, '/api/')) {
         }
         if (preg_match('#^/api/books/(\d+)/reupload$#', $path, $m) && $method === 'POST') {
             BookController::reupload((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/attach-file$#', $path, $m) && $method === 'POST') {
+            BookController::attachFile((int)$m[1]);
         }
         if (preg_match('#^/api/books/(\d+)/cover$#', $path, $m)) {
             $bookId = (int)$m[1];

@@ -95,7 +95,7 @@ CSS;
         if ($cover !== null) {
             $zip->addFile("OEBPS/images/{$coverName}", $cover['bytes'], false);
             $manifestItems[] = '<item id="cover-image" href="images/' . $coverName . '" media-type="' . $cover['mime'] . '" properties="cover-image"/>';
-            $zip->addFile('OEBPS/cover.xhtml', self::xhtml($title, '<div class="cover-page"><img src="images/' . $coverName . '" alt="Cover"/></div>', 'kindle.css'));
+            $zip->addFile('OEBPS/cover.xhtml', self::xhtml($title, '<div class="cover-page"><img src="images/' . $coverName . '" alt="Cover"/></div>', 'styles/kindle.css', $lang));
             $manifestItems[] = '<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>';
             $spine[] = '<itemref idref="cover" linear="yes"/>';
         }
@@ -104,12 +104,12 @@ CSS;
         $titlePage = '<div class="titlepage"><h1>' . self::x($title) . '</h1>'
             . (trim((string)$book['subtitle']) !== '' ? '<p><em>' . self::x((string)$book['subtitle']) . '</em></p>' : '')
             . ($author !== '' ? '<p>' . self::x($author) . '</p>' : '') . '</div>';
-        $zip->addFile('OEBPS/titlepage.xhtml', self::xhtml($title, $titlePage, 'styles/kindle.css'));
+        $zip->addFile('OEBPS/titlepage.xhtml', self::xhtml($title, $titlePage, 'styles/kindle.css', $lang));
         $manifestItems[] = '<item id="titlepage" href="titlepage.xhtml" media-type="application/xhtml+xml"/>';
         $spine[] = '<itemref idref="titlepage"/>';
 
         foreach ($chapters as $c) {
-            $zip->addFile('OEBPS/' . $c['file'], self::xhtml($c['title'], $c['body'], '../styles/kindle.css'));
+            $zip->addFile('OEBPS/' . $c['file'], self::xhtml($c['title'], $c['body'], '../styles/kindle.css', $lang));
             $manifestItems[] = '<item id="' . $c['id'] . '" href="' . $c['file'] . '" media-type="application/xhtml+xml"/>';
             $spine[] = '<itemref idref="' . $c['id'] . '"/>';
         }
@@ -126,10 +126,15 @@ CSS;
         foreach ($chapters as $c) {
             $navLis .= '<li><a href="' . $c['file'] . '">' . self::x($c['title']) . '</a></li>';
         }
+        $landmarks = ($cover !== null ? '<li><a epub:type="cover" href="cover.xhtml">Cover</a></li>' : '')
+            . '<li><a epub:type="bodymatter" href="' . $chapters[0]['file'] . '">Beginn</a></li>';
         $nav = '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
+            . '<!DOCTYPE html>' . "\n"
             . '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="' . $lang . '" lang="' . $lang . '">'
             . '<head><meta charset="utf-8"/><title>Inhaltsverzeichnis</title></head><body>'
-            . '<nav epub:type="toc" id="toc"><h1>Inhaltsverzeichnis</h1><ol>' . $navLis . '</ol></nav></body></html>';
+            . '<nav epub:type="toc" id="toc"><h1>Inhaltsverzeichnis</h1><ol>' . $navLis . '</ol></nav>'
+            . '<nav epub:type="landmarks" hidden="hidden"><ol>' . $landmarks . '</ol></nav>'
+            . '</body></html>';
         $zip->addFile('OEBPS/nav.xhtml', $nav);
 
         // toc.ncx (EPUB 2)
@@ -151,7 +156,7 @@ CSS;
         // content.opf
         $meta = '<dc:identifier id="bookid">' . self::x($uid) . '</dc:identifier>'
             . '<dc:title>' . self::x($title) . '</dc:title>'
-            . ($author !== '' ? '<dc:creator opf:role="aut">' . self::x($author) . '</dc:creator>' : '')
+            . ($author !== '' ? '<dc:creator id="creator">' . self::x($author) . '</dc:creator><meta refines="#creator" property="role" scheme="marc:relators">aut</meta>' : '')
             . '<dc:language>' . $lang . '</dc:language>';
         if (trim((string)$book['description']) !== '') {
             $meta .= '<dc:description>' . self::x(mb_substr((string)$book['description'], 0, 2000)) . '</dc:description>';
@@ -229,11 +234,11 @@ CSS;
         return preg_match('/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/', $l) ? $l : 'de';
     }
 
-    private static function xhtml(string $title, string $body, string $css): string
+    private static function xhtml(string $title, string $body, string $css, string $lang = 'de'): string
     {
         return '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
             . '<!DOCTYPE html>' . "\n"
-            . '<html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="utf-8"/><title>' . self::x($title) . '</title>'
+            . '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="' . $lang . '" lang="' . $lang . '"><head><meta charset="utf-8"/><title>' . self::x($title) . '</title>'
             . '<link rel="stylesheet" type="text/css" href="' . $css . '"/></head><body>' . $body . '</body></html>';
     }
 

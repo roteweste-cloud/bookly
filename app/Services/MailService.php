@@ -204,7 +204,7 @@ final class MailService
 
         $b = '--' . $boundary . "\r\n"
             . "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
-            . chunk_split(base64_encode($text), 76, "\r\n");
+            . rtrim(chunk_split(base64_encode($text), 76, "\r\n"), "\r\n") . "\r\n";
 
         if ($attachment !== null) {
             $data = file_get_contents((string)$attachment['path']);
@@ -212,14 +212,14 @@ final class MailService
                 throw new RuntimeException('Anhang konnte nicht gelesen werden.');
             }
             $name = (string)$attachment['name'];
-            $asciiName = preg_replace('/[^A-Za-z0-9._ -]+/', '_', $name) ?: 'buch';
-            $b .= '--' . $boundary . "\r\n"
+            $asciiName = trim(preg_replace('/[^A-Za-z0-9._ -]+/', '_', $name) ?: 'buch');
+            $b .= "\r\n--" . $boundary . "\r\n"
                 . 'Content-Type: ' . ($attachment['mime'] ?? 'application/octet-stream') . '; name="' . $asciiName . "\"\r\n"
                 . "Content-Transfer-Encoding: base64\r\n"
                 . 'Content-Disposition: attachment; filename="' . $asciiName . "\"; filename*=UTF-8''" . rawurlencode($name) . "\r\n\r\n"
-                . chunk_split(base64_encode($data), 76, "\r\n");
+                . rtrim(chunk_split(base64_encode($data), 76, "\r\n"), "\r\n") . "\r\n";
         }
-        $b .= '--' . $boundary . "--\r\n";
+        $b .= "\r\n--" . $boundary . "--\r\n";
         return [$h, $b];
     }
 
@@ -254,7 +254,8 @@ final class MailService
 
         try {
             self::expect($fp, [220]);
-            $ehloHost = 'bookly.local';
+            $rawDomain = substr(strrchr((string)$cfg['from_email'], '@') ?: '', 1);
+            $ehloHost = preg_match('/^[a-z0-9.-]+\.[a-z]{2,}$/i', $rawDomain) ? $rawDomain : 'localhost';
             self::cmd($fp, "EHLO {$ehloHost}", [250]);
             if ($enc === 'tls') {
                 self::cmd($fp, 'STARTTLS', [220]);

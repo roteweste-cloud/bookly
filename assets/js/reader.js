@@ -3,7 +3,7 @@ import { navigate } from './app.js';
 import { anchorFromCharRange, applyHighlightsToDom, charOffsetFromPoint, collectTextNodes, expandOffsetToWord, findFirstVisibleCharOffset, getClientRectsForCharRange, getRectForCharOffset, resolveSearchMatchInDom, selectionToAnchor, unwrapMarks, wrapTextRange } from './highlights.js';
 import { extractCoverAura, migrateReaderPrefs, READING_PRESETS, resolveReaderProfile, resolveReaderSlot, themeBarMeta, themeForSlot } from './typography.js';
 import { getEffectiveUiTheme, getUiMode, setUiMode, UI_BAR_COLORS, UI_MODE_META, UI_MODES } from './theme.js';
-import { AMBIENT_PRESETS, getAmbientState, playPageTurnSound, setAmbientVolume, setScreenKeepAwake, startAmbient, stopAmbient, triggerHaptic } from './ambient.js';
+import { AMBIENT_GROUPS, AMBIENT_PRESETS, getAmbientPreset, getAmbientState, onAmbientStateChange, playPageTurnSound, setAmbientVolume, setScreenKeepAwake, startAmbient, stopAmbient, triggerHaptic } from './ambient.js';
 import { cacheBookForOffline, enqueueOfflineSync, fetchChapterCached, fetchManifestCached, prefetchAdjacentChapters } from './offline.js';
 import { createSessionTracker, maybeShowContextBridge, openAusklangOverlay, openLookupPopover, wireFootnotesAndLightbox } from './reader-extras.js';
 import { openFeedbackModal } from './feedback.js';
@@ -1212,25 +1212,61 @@ export async function renderReader(container, bookId, { shareToken = null, start
         toast(`Einschlaftimer: ${mins} Min.`);
     }
 
+    function updateAmbientButton() {
+        const btn = document.getElementById('r-ambient-btn');
+        if (!btn) return;
+        const amb = getAmbientState();
+        const isActive = amb.preset && amb.preset !== 'off';
+        btn.classList.toggle('is-active', Boolean(isActive));
+        if (isActive) {
+            const p = getAmbientPreset(amb.preset);
+            btn.title = amb.loading ? `Lädt: ${p.label}…` : `Klangwelt: ${p.label}`;
+        } else {
+            btn.title = 'Klangwelten & Einschlaftimer';
+        }
+    }
+
+    const unsubscribeAmbient = onAmbientStateChange(() => {
+        updateAmbientButton();
+        if (ambientOpen) renderAmbientPopover();
+    });
+
     function renderAmbientPopover() {
         const slot = document.getElementById('r-ambient-slot');
         if (!ambientOpen) { slot.innerHTML = ''; return; }
+        const prevScroll = slot.querySelector('#r-ambient-pop')?.scrollTop || 0;
         const amb = getAmbientState();
+        const volPct = Math.round((prefs.ambient_volume || 0.35) * 100);
         slot.innerHTML = `
-            <div class="reader-popover" id="r-ambient-pop">
+            <div class="reader-popover ambient-popover" id="r-ambient-pop">
                 <div class="pop-section">
-                    <div class="pop-label"><span>Klangwelten (100 % offline)</span></div>
-                    <div class="ambient-grid">
-                        ${AMBIENT_PRESETS.map(p => `
-                            <button class="ambient-chip ${amb.preset === p.key ? 'active' : ''}" data-amb="${p.key}" type="button">
-                                <span class="ambient-chip-icon">${p.icon}</span>
-                                <span>${p.label}</span>
-                            </button>
-                        `).join('')}
+                    <div class="pop-label ambient-header-row">
+                        <span>Klangwelten (100 % offline)</span>
+                        <button class="ambient-off-btn ${amb.preset === 'off' ? 'active' : ''}" data-amb="off" type="button" title="Kein Hintergrundgeräusch">○ Stille</button>
                     </div>
+                    ${AMBIENT_GROUPS.map(g => {
+                        const items = AMBIENT_PRESETS.filter(p => p.group === g.key);
+                        return `
+                            <div class="ambient-group">
+                                <div class="ambient-group-title">${g.label}</div>
+                                <div class="ambient-grid">
+                                    ${items.map(p => {
+                                        const isActive = amb.preset === p.key;
+                                        const isLoading = amb.loading === p.key;
+                                        return `
+                                            <button class="ambient-chip ${isActive ? 'active' : ''} ${isLoading ? 'is-loading' : ''}" data-amb="${p.key}" type="button" title="${esc(p.hint || p.label)}">
+                                                <span class="ambient-chip-icon">${p.icon}</span>
+                                                <span>${isLoading ? 'Lädt…' : p.label}</span>
+                                            </button>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
                 </div>
                 <div class="pop-section">
-                    <div class="pop-label"><span>Lautstärke</span><span>${Math.round((prefs.ambient_volume || 0.35) * 100)} %</span></div>
+                    <div class="pop-label"><span>Lautstärke</span><span id="p-amb-vol-val">${volPct} %</span></div>
                     <input type="range" min="0.05" max="1" step="0.05" value="${prefs.ambient_volume || 0.35}" id="p-amb-vol" style="width:100%">
                 </div>
                 <div class="pop-section">
@@ -1245,17 +1281,23 @@ export async function renderReader(container, bookId, { shareToken = null, start
                 </div>
             </div>
         `;
+        const pop = slot.querySelector('#r-ambient-pop');
+        if (pop && prevScroll > 0) pop.scrollTop = prevScroll;
+
         slot.querySelectorAll('[data-amb]').forEach(btn => btn.addEventListener('click', () => {
             const key = btn.dataset.amb;
             prefs.ambient_sound = key;
             startAmbient(key, prefs.ambient_volume || 0.35);
-            renderAmbientPopover();
             savePrefs();
         }));
-        slot.querySelector('#p-amb-vol')?.addEventListener('input', (e) => {
+        const volInput = slot.querySelector('#p-amb-vol');
+        const volVal = slot.querySelector('#p-amb-vol-val');
+        volInput?.addEventListener('input', (e) => {
             prefs.ambient_volume = parseFloat(e.target.value);
             setAmbientVolume(prefs.ambient_volume);
-            renderAmbientPopover();
+            if (volVal) volVal.textContent = `${Math.round(prefs.ambient_volume * 100)} %`;
+        });
+        volInput?.addEventListener('change', () => {
             savePrefs();
         });
         slot.querySelectorAll('[data-sleep]').forEach(btn => btn.addEventListener('click', () => {
@@ -2576,6 +2618,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         }
         isDestroyed = true;
         cancelSleepTimer();
+        unsubscribeAmbient();
         stopAmbient(250);
         setScreenKeepAwake(false);
         clearTimeout(wakeInactivityTimer);

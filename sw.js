@@ -1,5 +1,6 @@
 // Bookly – Offline-fähiger PWA Service Worker (App-Shell, JS-Module, CSS & Fonts)
-const CACHE_NAME = 'bookly-shell-v7';
+const CACHE_NAME = 'bookly-shell-v8';
+const AUDIO_CACHE_NAME = 'bookly-audio-v1';
 const STATIC_URLS = [
     './',
     './assets/css/tokens.css',
@@ -34,7 +35,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) =>
-            Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+            Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== AUDIO_CACHE_NAME).map((k) => caches.delete(k)))
         )
     );
     self.clients.claim();
@@ -49,12 +50,28 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Fonts & Natur-Audio: Cache-First (Audio wird beim ersten Abspielen offline gesichert)
-    if (url.pathname.includes('/assets/fonts/') || url.pathname.includes('/assets/audio/')) {
+    // Natur- & Lese-Audio: Eigener persistenter Cache (bleibt über App-Updates erhalten)
+    if (url.pathname.includes('/assets/audio/')) {
         event.respondWith(
             caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-                const clone = res.clone();
-                caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+                if (res && res.ok) {
+                    const clone = res.clone();
+                    caches.open(AUDIO_CACHE_NAME).then((c) => c.put(req, clone));
+                }
+                return res;
+            }))
+        );
+        return;
+    }
+
+    // Fonts: Cache-First im App-Shell-Cache
+    if (url.pathname.includes('/assets/fonts/')) {
+        event.respondWith(
+            caches.match(req).then((cached) => cached || fetch(req).then((res) => {
+                if (res && res.ok) {
+                    const clone = res.clone();
+                    caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+                }
                 return res;
             }))
         );

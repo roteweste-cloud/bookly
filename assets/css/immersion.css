@@ -406,6 +406,43 @@
 }
 
 /* ---------- Ambient & Einschlaftimer Popover (#16, #18) ---------- */
+.ambient-popover {
+    max-height: 78vh;
+    overflow-y: auto;
+}
+.ambient-header-row {
+    align-items: center;
+    gap: 8px;
+}
+.ambient-off-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    padding: 3px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.ambient-off-btn.active {
+    background: var(--surface-elevated);
+    border-color: var(--r-aura);
+    color: var(--ink);
+    font-weight: 600;
+}
+.ambient-group + .ambient-group {
+    margin-top: 10px;
+}
+.ambient-group-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    margin: 2px 0 6px;
+    letter-spacing: 0.04em;
+}
 .ambient-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -416,14 +453,16 @@
     flex-direction: column;
     align-items: center;
     gap: 4px;
-    padding: 8px 6px;
+    padding: 8px 4px;
     border-radius: 10px;
     border: 1px solid var(--border);
     background: var(--bg-subtle);
     color: var(--ink-muted);
-    font-size: 11.5px;
+    font-size: 11px;
+    line-height: 1.2;
+    text-align: center;
     cursor: pointer;
-    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
 .ambient-chip.active {
     background: var(--surface-elevated);
@@ -431,9 +470,22 @@
     color: var(--ink);
     font-weight: 600;
 }
+.ambient-chip.is-loading {
+    opacity: 0.72;
+    animation: ambientPulse 1.1s ease-in-out infinite;
+}
+@keyframes ambientPulse {
+    0%, 100% { opacity: 0.6; }
+    50% { opacity: 1; }
+}
 .ambient-chip-icon {
     font-size: 17px;
     line-height: 1;
+}
+#r-ambient-btn.is-active {
+    color: var(--r-aura);
+    background: color-mix(in srgb, var(--r-aura) 14%, transparent);
+    border-radius: 8px;
 }
 .sleep-badge {
     font-size: 11px;

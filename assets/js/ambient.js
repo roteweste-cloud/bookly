@@ -3,14 +3,30 @@
 
 import { apiUrl } from './api.js';
 
+export const AMBIENT_GROUPS = [
+    { key: 'places', label: 'Leseorte' },
+    { key: 'nature', label: 'Natur & Draußen' },
+];
+
 export const AMBIENT_PRESETS = [
-    { key: 'off', label: 'Stille', icon: '○', file: null },
-    { key: 'rain', label: 'Regen', icon: '🌧', file: '/assets/audio/rain.mp3' },
-    { key: 'fireplace', label: 'Kamin', icon: '🔥', file: '/assets/audio/fireplace.mp3' },
-    { key: 'forest', label: 'Wald & Wind', icon: '🌲', file: '/assets/audio/forest.mp3' },
-    { key: 'ocean', label: 'Meer', icon: '🌊', file: '/assets/audio/ocean.mp3' },
-    { key: 'train', label: 'Nachtzug', icon: '🚂', file: '/assets/audio/train.mp3' },
-    { key: 'night', label: 'Sommernacht', icon: '☾', file: '/assets/audio/night.mp3' },
+    { key: 'off', label: 'Stille', icon: '○', file: null, group: null, hint: 'Kein Hintergrundgeräusch', gain: 1.0 },
+    // Leseorte (2 × 3)
+    { key: 'library', label: 'Bibliothek', icon: '📖', file: '/assets/audio/library.mp3', group: 'places', hint: 'Ruhiger Lesesaal & leises Blättern', gain: 1.05 },
+    { key: 'cafe', label: 'Café', icon: '☕', file: '/assets/audio/cafe.mp3', group: 'places', hint: 'Gemütliches Kaffeehaus im Hintergrund', gain: 0.85 },
+    { key: 'fireplace', label: 'Kamin', icon: '🔥', file: '/assets/audio/fireplace.mp3', group: 'places', hint: 'Warmes, knisterndes Kaminfeuer', gain: 1.0 },
+    { key: 'rain_window', label: 'Am Fenster', icon: '🪟', file: '/assets/audio/rain-window.mp3', group: 'places', hint: 'Sanfter Regen gegen die Fensterscheibe', gain: 0.95 },
+    { key: 'train', label: 'Nachtzug', icon: '🚂', file: '/assets/audio/train.mp3', group: 'places', hint: 'Ruhiges, gleichmäßiges Gleisrollen', gain: 0.95 },
+    { key: 'cat', label: 'Katze', icon: '🐈', file: '/assets/audio/cat.mp3', group: 'places', hint: 'Leises Katzenschnurren im Lesesessel', gain: 1.05 },
+    // Natur & Draußen (3 × 3)
+    { key: 'park', label: 'Im Park', icon: '🌳', file: '/assets/audio/park.mp3', group: 'nature', hint: 'Parkbank & sanftes Vogelgezwitscher', gain: 0.95 },
+    { key: 'woodland', label: 'Waldbach', icon: '🌿', file: '/assets/audio/woodland.mp3', group: 'nature', hint: 'Waldlichtung mit sanftem Bach & Amseln', gain: 0.95 },
+    { key: 'forest', label: 'Wald & Wind', icon: '🌲', file: '/assets/audio/forest.mp3', group: 'nature', hint: 'Sanftes Blätterrauschen im Wind', gain: 1.0 },
+    { key: 'river', label: 'Flussufer', icon: '💧', file: '/assets/audio/river.mp3', group: 'nature', hint: 'Ruhiges Fließen beim Lesen am Wasser', gain: 0.9 },
+    { key: 'rain_leaves', label: 'Gartenregen', icon: '🍃', file: '/assets/audio/rain-leaves.mp3', group: 'nature', hint: 'Leichter Regen auf Blättern & Veranda', gain: 0.95 },
+    { key: 'rain', label: 'Regen', icon: '🌧', file: '/assets/audio/rain.mp3', group: 'nature', hint: 'Sanfter Regen im Freien', gain: 1.0 },
+    { key: 'ocean', label: 'Meer', icon: '🌊', file: '/assets/audio/ocean.mp3', group: 'nature', hint: 'Ruhiges Meeresrauschen', gain: 1.0 },
+    { key: 'evening_village', label: 'Abenddorf', icon: '🏡', file: '/assets/audio/evening-village.mp3', group: 'nature', hint: 'Ruhiger Sommerabend auf dem Balkon', gain: 0.95 },
+    { key: 'night', label: 'Sommernacht', icon: '☾', file: '/assets/audio/night.mp3', group: 'nature', hint: 'Sanftes Grillenzirpen in der Nacht', gain: 1.0 },
 ];
 
 // Kompatibilitäts-Mapping für ältere gespeicherte Preset-Namen
@@ -21,8 +37,29 @@ let masterGain = null;
 let activeSources = [];
 let loopTimer = null;
 let currentPreset = 'off';
+let loadingPreset = null;
+let currentPresetGain = 1.0;
 let currentVolume = 0.35;
 let playGeneration = 0;
+
+const stateListeners = new Set();
+
+function notifyState() {
+    const state = getAmbientState();
+    stateListeners.forEach((fn) => {
+        try { fn(state); } catch { /* ignore */ }
+    });
+}
+
+export function onAmbientStateChange(listener) {
+    stateListeners.add(listener);
+    return () => stateListeners.delete(listener);
+}
+
+export function getAmbientPreset(key) {
+    const resolved = LEGACY_MAP[key] || key;
+    return AMBIENT_PRESETS.find((p) => p.key === resolved) || AMBIENT_PRESETS[0];
+}
 
 const decodedBufferCache = new Map(); // presetKey -> AudioBuffer
 const CROSSFADE_SEC = 4.0;
@@ -51,7 +88,7 @@ async function loadPresetBuffer(ctx, presetObj) {
     return buf;
 }
 
-export function stopAmbient(fadeMs = 450) {
+export function stopAmbient(fadeMs = 450, silent = false) {
     playGeneration++;
     if (loopTimer) {
         clearTimeout(loopTimer);
@@ -61,6 +98,8 @@ export function stopAmbient(fadeMs = 450) {
     const sourcesToStop = activeSources;
     activeSources = [];
     currentPreset = 'off';
+    loadingPreset = null;
+    currentPresetGain = 1.0;
 
     if (masterGain && audioCtx) {
         const now = audioCtx.currentTime;
@@ -87,10 +126,11 @@ export function stopAmbient(fadeMs = 450) {
             try { gain.disconnect(); } catch { /* ignore */ }
         });
     }
+    if (!silent) notifyState();
 }
 
 /**
- * Startet eine authentische Naturaufnahme mit bruchlosem 4-Sekunden-Equal-Power-Crossfade.
+ * Startet eine authentische Natur- oder Leseort-Aufnahme mit bruchlosem 4-Sekunden-Equal-Power-Crossfade.
  */
 export async function startAmbient(preset, volume = currentVolume) {
     const resolvedKey = LEGACY_MAP[preset] || preset;
@@ -106,25 +146,40 @@ export async function startAmbient(preset, volume = currentVolume) {
         return;
     }
 
-    stopAmbient(220);
+    stopAmbient(220, true);
     const myGen = ++playGeneration;
     const ctx = ensureAudioContext();
-    if (!ctx) return;
+    if (!ctx) {
+        notifyState();
+        return;
+    }
 
     currentPreset = resolvedKey;
+    currentPresetGain = Number(presetObj.gain) || 1.0;
+    loadingPreset = decodedBufferCache.has(resolvedKey) ? null : resolvedKey;
+    notifyState();
 
     let buffer;
     try {
         buffer = await loadPresetBuffer(ctx, presetObj);
     } catch {
-        if (myGen === playGeneration) currentPreset = 'off';
+        if (myGen === playGeneration) {
+            currentPreset = 'off';
+            loadingPreset = null;
+            currentPresetGain = 1.0;
+            notifyState();
+        }
         return;
     }
     if (myGen !== playGeneration) return;
 
+    loadingPreset = null;
+    notifyState();
+
     const master = ctx.createGain();
+    const targetGain = Math.min(0.85, currentVolume * 0.55 * currentPresetGain);
     master.gain.setValueAtTime(0.0001, ctx.currentTime);
-    master.gain.linearRampToValueAtTime(currentVolume * 0.55, ctx.currentTime + 1.1);
+    master.gain.linearRampToValueAtTime(targetGain, ctx.currentTime + 1.1);
     master.connect(ctx.destination);
     masterGain = master;
 
@@ -181,12 +236,13 @@ export async function startAmbient(preset, volume = currentVolume) {
 export function setAmbientVolume(volume) {
     currentVolume = Math.max(0.02, Math.min(1, Number(volume) || 0.35));
     if (masterGain && audioCtx) {
-        masterGain.gain.setTargetAtTime(currentVolume * 0.55, audioCtx.currentTime, 0.08);
+        const targetGain = Math.min(0.85, currentVolume * 0.55 * currentPresetGain);
+        masterGain.gain.setTargetAtTime(targetGain, audioCtx.currentTime, 0.08);
     }
 }
 
 export function getAmbientState() {
-    return { preset: currentPreset, volume: currentVolume };
+    return { preset: currentPreset, loading: loadingPreset, volume: currentVolume };
 }
 
 /**

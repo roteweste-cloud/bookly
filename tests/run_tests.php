@@ -416,5 +416,33 @@ assertTrue(
     'attachFileToBook rüstet Amazon-Buch mit EPUB auf, erhält ASIN/URL/Metadaten & verankert Kindle-Markierungen'
 );
 
+// Klangwelten-Integrität: Alle in ambient.js referenzierten MP3s existieren, sind gültig & in CREDITS.txt dokumentiert
+$ambientJs = (string)file_get_contents(dirname(__DIR__) . '/assets/js/ambient.js');
+$creditsTxt = (string)file_get_contents(dirname(__DIR__) . '/assets/audio/CREDITS.txt');
+preg_match_all("#file:\s*'(/assets/audio/[a-z0-9\-]+\.mp3)'#", $ambientJs, $audioMatches);
+$audioFiles = array_values(array_unique($audioMatches[1] ?? []));
+$allAudioValid = count($audioFiles) >= 15;
+$allCredited = true;
+foreach ($audioFiles as $relPath) {
+    $absPath = dirname(__DIR__) . $relPath;
+    $baseName = basename($relPath);
+    if (!is_file($absPath) || filesize($absPath) < 50000) {
+        $allAudioValid = false;
+        break;
+    }
+    $head = (string)file_get_contents($absPath, false, null, 0, 4);
+    $isId3 = str_starts_with($head, 'ID3');
+    $isMpegSync = strlen($head) >= 2 && ord($head[0]) === 0xFF && (ord($head[1]) & 0xE0) === 0xE0;
+    if (!$isId3 && !$isMpegSync) {
+        $allAudioValid = false;
+        break;
+    }
+    if (!str_contains($creditsTxt, $baseName)) {
+        $allCredited = false;
+    }
+}
+assertTrue($allAudioValid, 'Alle ' . count($audioFiles) . ' Klangwelten-MP3s aus ambient.js existieren und besitzen gültige MP3-Header');
+assertTrue($allCredited, 'Alle Klangwelten-MP3s sind in assets/audio/CREDITS.txt dokumentiert');
+
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

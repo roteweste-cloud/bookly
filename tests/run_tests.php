@@ -263,7 +263,7 @@ foreach ($bz->listFiles() as $f) {
 assertTrue($xmlOk, 'EpubBuilder: alle XHTML/OPF/NCX-Dateien sind wohlgeformtes XML');
 $opf = (string)$bz->get('OEBPS/content.opf');
 assertTrue(str_contains($opf, '<dc:title>Kindle Test &amp; Co</dc:title>') && str_contains($opf, 'Äöü Autor') && $bz->has('OEBPS/nav.xhtml') && $bz->has('OEBPS/toc.ncx'), 'EpubBuilder: OPF-Metadaten, nav.xhtml (EPUB3) und toc.ncx (EPUB2)');
-$imgFiles = array_filter($bz->listFiles(), static fn($f) => str_starts_with($f, 'OEBPS/images/'));
+$imgFiles = array_filter($bz->listFiles(), static fn($f) => str_starts_with($f, 'OEBPS/images/') && !str_starts_with($f, 'OEBPS/images/cover.'));
 $ch1 = (string)$bz->get('OEBPS/chapters/ch1.xhtml');
 assertTrue(count($imgFiles) === 1 && str_contains($ch1, 'src="../images/') && !str_contains($ch1, '/api/books/'), 'EpubBuilder: Bild eingebettet & API-Pfad umgeschrieben');
 assertTrue(str_contains($ch1, 'Umlauten äöüß &amp; Sonderzeichen') && str_contains($ch1, '<br/>'), 'EpubBuilder: UTF-8 & selbstschließende Tags korrekt');

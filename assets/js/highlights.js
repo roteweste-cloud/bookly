@@ -17,6 +17,84 @@ export function collectTextNodes(root) {
 }
 
 /**
+ * Trimmt führende und abschließende Whitespace-Zeichen aus einem Zeichenbereich [start, end),
+ * damit Markierungen nie unsichtbare Zeilenumbrüche zwischen Absätzen/Bildern einschließen.
+ */
+function trimCharRange(fullText, start, end) {
+    let s = Math.max(0, Math.min(fullText.length, start));
+    let e = Math.max(s, Math.min(fullText.length, end));
+    while (s < e && /\s/.test(fullText[s])) s++;
+    while (e > s && /\s/.test(fullText[e - 1])) e--;
+    return { start: s, end: e };
+}
+
+/**
+ * Löst eine DOM-Range-Grenze (Textknoten oder Element-Ebene) exakt in einen Zeichen-Offset auf.
+ */
+function resolveBoundaryOffset(root, nodes, container, offset) {
+    if (!container || !root.contains(container)) return -1;
+    if (container.nodeType === Node.TEXT_NODE) {
+        const found = nodes.find(item => item.node === container);
+        return found ? found.start + Math.max(0, Math.min(container.nodeValue.length, offset)) : -1;
+    }
+    if (container.nodeType === Node.ELEMENT_NODE) {
+        const children = container.childNodes;
+        if (offset < children.length) {
+            const refNode = children[offset];
+            for (const item of nodes) {
+                if (item.node === refNode) return item.start;
+                const pos = refNode.compareDocumentPosition(item.node);
+                if ((pos & Node.DOCUMENT_POSITION_CONTAINED_BY) || (pos & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    return item.start;
+                }
+            }
+            return nodes.length ? nodes[nodes.length - 1].end : 0;
+        }
+        // Ende des Elements: letzter Textknoten innerhalb von container
+        for (let i = nodes.length - 1; i >= 0; i--) {
+            if (container.contains(nodes[i].node)) {
+                return nodes[i].end;
+            }
+        }
+        // Fallback: erster Textknoten nach container
+        for (const item of nodes) {
+            const pos = container.compareDocumentPosition(item.node);
+            if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+                return item.start;
+            }
+        }
+        return nodes.length ? nodes[nodes.length - 1].end : 0;
+    }
+    return -1;
+}
+
+/**
+ * Prüft, ob ein reiner Whitespace-Ausschnitt strukturell/kollabierend ist (z. B. '\n' zwischen
+ * </p> und <figure> oder <p>). Würde man ihn in <mark> wickeln, entstünde eine sichtbare Leerzeile!
+ */
+function isCollapsibleWhitespace(textNode, slice) {
+    if (/\S/.test(slice)) return false;
+    const parent = textNode.parentElement;
+    if (!parent) return true;
+    const nonInlineContainers = new Set([
+        'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'COLGROUP',
+        'UL', 'OL', 'DL', 'FIGURE', 'SELECT',
+    ]);
+    if (nonInlineContainers.has(parent.tagName)) return true;
+
+    const isInlineNode = (n) => {
+        if (!n) return false;
+        if (n.nodeType === Node.TEXT_NODE) return /\S/.test(n.nodeValue || '');
+        if (n.nodeType !== Node.ELEMENT_NODE) return false;
+        if (n.tagName === 'BR') return false;
+        const disp = getComputedStyle(n).display;
+        return disp.startsWith('inline') || disp === 'ruby' || disp === 'ruby-text';
+    };
+
+    return !isInlineNode(textNode.previousSibling) || !isInlineNode(textNode.nextSibling);
+}
+
+/**
  * Berechnet aus einer Browser-Selection den exakten W3C-Dual-Anchor (Offsets + Quote + Prefix/Suffix).
  */
 export function selectionToAnchor(root, selection) {
@@ -25,19 +103,10 @@ export function selectionToAnchor(root, selection) {
     if (!root.contains(range.commonAncestorContainer)) return null;
 
     const { nodes, fullText } = collectTextNodes(root);
-    let startOffset = -1;
-    let endOffset = -1;
+    let startOffset = resolveBoundaryOffset(root, nodes, range.startContainer, range.startOffset);
+    let endOffset = resolveBoundaryOffset(root, nodes, range.endContainer, range.endOffset);
 
-    for (const item of nodes) {
-        if (item.node === range.startContainer) {
-            startOffset = item.start + range.startOffset;
-        }
-        if (item.node === range.endContainer) {
-            endOffset = item.start + range.endOffset;
-        }
-    }
-
-    // Fallback, falls Start/End auf Element-Ebene liegen
+    // Fallback, falls Start/End nicht direkt aufgelöst werden konnten
     if (startOffset < 0 || endOffset < 0 || endOffset <= startOffset) {
         const raw = selection.toString().trim();
         if (!raw) return null;
@@ -47,15 +116,16 @@ export function selectionToAnchor(root, selection) {
         endOffset = idx + raw.length;
     }
 
-    const quote = fullText.slice(startOffset, endOffset).trim();
-    if (!quote) return null;
+    const trimmed = trimCharRange(fullText, startOffset, endOffset);
+    if (trimmed.end <= trimmed.start) return null;
 
+    const quote = fullText.slice(trimmed.start, trimmed.end);
     return {
-        start_offset: startOffset,
-        end_offset: endOffset,
+        start_offset: trimmed.start,
+        end_offset: trimmed.end,
         quote_exact: quote,
-        quote_prefix: fullText.slice(Math.max(0, startOffset - 36), startOffset),
-        quote_suffix: fullText.slice(endOffset, endOffset + 36),
+        quote_prefix: fullText.slice(Math.max(0, trimmed.start - 36), trimmed.start),
+        quote_suffix: fullText.slice(trimmed.end, trimmed.end + 36),
     };
 }
 
@@ -70,7 +140,8 @@ function resolveAnchor(fullText, hl) {
     if (hl.start_offset >= 0 && hl.end_offset <= fullText.length) {
         const slice = fullText.slice(hl.start_offset, hl.end_offset);
         if (slice.trim() === quote.trim()) {
-            return { start: hl.start_offset, end: hl.end_offset };
+            const trimmed = trimCharRange(fullText, hl.start_offset, hl.end_offset);
+            if (trimmed.end > trimmed.start) return trimmed;
         }
     }
 
@@ -79,20 +150,20 @@ function resolveAnchor(fullText, hl) {
         const idx = fullText.indexOf(hl.quote_prefix + quote);
         if (idx >= 0) {
             const s = idx + hl.quote_prefix.length;
-            return { start: s, end: s + quote.length };
+            return trimCharRange(fullText, s, s + quote.length);
         }
     }
     if (hl.quote_suffix) {
         const idx = fullText.indexOf(quote + hl.quote_suffix);
         if (idx >= 0) {
-            return { start: idx, end: idx + quote.length };
+            return trimCharRange(fullText, idx, idx + quote.length);
         }
     }
 
     // 3. Direkte Zitat-Suche
     const idx = fullText.indexOf(quote);
     if (idx >= 0) {
-        return { start: idx, end: idx + quote.length };
+        return trimCharRange(fullText, idx, idx + quote.length);
     }
 
     // 4. Whitespace-normalisierter Fallback (z. B. bei absatzübergreifenden Markierungen)
@@ -104,7 +175,7 @@ function resolveAnchor(fullText, hl) {
             suffix: (hl.quote_suffix || '').replace(/\s+/g, ' ').trim(),
             offset: hl.start_offset || 0,
         });
-        if (res) return res;
+        if (res) return trimCharRange(fullText, res.start, res.end);
     }
     return null;
 }
@@ -115,16 +186,22 @@ function resolveAnchor(fullText, hl) {
  * Gibt alle erzeugten <mark>-Elemente in Dokumentreihenfolge zurück.
  */
 export function wrapTextRange(root, start, end, { className = 'bookly-hl', attrs = {}, tailAttrs = {} } = {}) {
-    const { nodes } = collectTextNodes(root);
-    const affected = nodes.filter(item => item.end > start && item.start < end);
+    const { nodes, fullText } = collectTextNodes(root);
+    const trimmed = trimCharRange(fullText, start, end);
+    if (trimmed.end <= trimmed.start) return [];
+
+    const affected = nodes.filter(item => item.end > trimmed.start && item.start < trimmed.end);
     const created = [];
 
     // Rückwärts iterieren, damit Split-Operationen frühere Offsets nicht verschieben
     for (let i = affected.length - 1; i >= 0; i--) {
         const item = affected[i];
-        const localStart = Math.max(0, start - item.start);
-        const localEnd = Math.min(item.node.nodeValue.length, end - item.start);
+        const localStart = Math.max(0, trimmed.start - item.start);
+        const localEnd = Math.min(item.node.nodeValue.length, trimmed.end - item.start);
         if (localEnd <= localStart) continue;
+
+        const slice = item.node.nodeValue.slice(localStart, localEnd);
+        if (isCollapsibleWhitespace(item.node, slice)) continue;
 
         let targetNode = item.node;
         if (localEnd < targetNode.nodeValue.length) {
@@ -549,12 +626,13 @@ export function getClientRectsForCharRange(root, startOffset, endOffset) {
  * Erzeugt aus einem Zeichenbereich [startOffset, endOffset) den W3C-Dual-Anchor für die Highlights-API.
  */
 export function anchorFromCharRange(root, startOffset, endOffset) {
-    const start = Math.min(startOffset, endOffset);
-    const end = Math.max(startOffset, endOffset);
-    if (end <= start) return null;
+    const rawStart = Math.min(startOffset, endOffset);
+    const rawEnd = Math.max(startOffset, endOffset);
+    if (rawEnd <= rawStart) return null;
     const { fullText } = collectTextNodes(root);
-    const quote = fullText.slice(start, end).trim();
-    if (!quote) return null;
+    const { start, end } = trimCharRange(fullText, rawStart, rawEnd);
+    if (end <= start) return null;
+    const quote = fullText.slice(start, end);
     return {
         start_offset: start,
         end_offset: end,

@@ -639,7 +639,9 @@ mark.bookly-hl {
     background: var(--hl-sand);
     color: inherit;
     border-radius: 3px;
-    padding: 0.05em 0.06em;
+    padding: 0.05em 0;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
     cursor: pointer;
     transition: filter 0.15s ease, box-shadow 0.15s ease;
 }
@@ -1543,11 +1545,15 @@ mark.bookly-search-pulse {
 
 /* ---------- Kindle Touch-Auswahl-Overlay (Smartphone / Tablet) ---------- */
 @media (hover: none), (pointer: coarse) {
-    .book-content {
+    .reader-shell:not(.input-mouse) .book-content {
         -webkit-user-select: none;
         user-select: none;
         -webkit-touch-callout: none;
     }
+}
+.reader-shell.input-mouse .book-content {
+    -webkit-user-select: text;
+    user-select: text;
 }
 .reader-sel-overlay {
     position: absolute;

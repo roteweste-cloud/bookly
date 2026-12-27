@@ -2103,8 +2103,21 @@ export async function renderReader(container, bookId, { shareToken = null, start
         if (slot) slot.innerHTML = '';
     }
 
+    let lastPointerType = null; // 'mouse' | 'pen' | 'touch' | null
+
+    function setInputMode(mode) {
+        lastPointerType = mode;
+        shell.classList.toggle('input-mouse', mode === 'mouse' || mode === 'pen');
+    }
+
     function isTouchLayout() {
         return window.innerWidth <= 720 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+    }
+
+    function isTouchInteraction() {
+        if (lastPointerType === 'mouse' || lastPointerType === 'pen') return false;
+        if (lastPointerType === 'touch') return true;
+        return isTouchLayout();
     }
 
     function positionHighlightPopover(popEl, targetRect, { preferAbove = true } = {}) {
@@ -2146,7 +2159,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         hideNoteTooltip();
         activeHlPopover = { anchor, existingHl };
         const slot = document.getElementById('r-hl-pop-slot');
-        const touch = isTouchLayout();
+        const touch = isTouchInteraction();
         let pickedColor = existingHl?.color || 'sand';
         const quoteText = existingHl ? existingHl.quote_exact : (anchor?.quote_exact || '');
 
@@ -2415,7 +2428,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         if (!anchor) return;
 
         // Wenn die mobile Leiste bereits für eine neue Auswahl offen ist, Anchor & Vorschau live aktualisieren
-        if (activeHlPopover && !activeHlPopover.existingHl && isTouchLayout()) {
+        if (activeHlPopover && !activeHlPopover.existingHl && isTouchInteraction()) {
             activeHlPopover.anchor = anchor;
             const prev = document.getElementById('hl-quote-preview');
             if (prev) prev.textContent = `„${anchor.quote_exact}“`;
@@ -2425,10 +2438,26 @@ export async function renderReader(container, bookId, { shareToken = null, start
         openHighlightPopover(anchor, rect, null);
     }
 
-    contentEl.addEventListener('mouseup', () => {
-        if (isShared) return;
+    const onShellPointerDown = (e) => {
+        if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+            setInputMode(e.pointerType);
+            if (kindleSel && !e.target.closest('#r-sel-overlay, #hl-popover-box')) {
+                clearKindleSelection();
+            }
+            if (activeHlPopover && !activeHlPopover.existingHl && e.target.closest('#r-content')) {
+                closeHighlightPopover();
+            }
+        } else if (e.pointerType === 'touch') {
+            setInputMode('touch');
+        }
+    };
+    shell.addEventListener('pointerdown', onShellPointerDown, { capture: true, passive: true });
+
+    const onDocumentMouseUp = () => {
+        if (isShared || kindleSel) return;
         setTimeout(handleSelectionForHighlight, 30);
-    });
+    };
+    document.addEventListener('mouseup', onDocumentMouseUp);
 
     const onSelectionChange = () => {
         if (isShared) return;
@@ -2616,6 +2645,9 @@ export async function renderReader(container, bookId, { shareToken = null, start
         if (zenMode && !settingsOpen && !drawerOpen) setZenPeek(false);
     });
     const onPointerMove = (e) => {
+        if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+            setInputMode(e.pointerType);
+        }
         if (zenMode && e.pointerType === 'mouse') flashZenPill();
     };
     shell.addEventListener('pointermove', onPointerMove, { passive: true });
@@ -2689,7 +2721,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
     };
 
     contentEl.addEventListener('contextmenu', (e) => {
-        if (!isTouchLayout()) return;
+        if (!isTouchInteraction()) return;
         e.preventDefault();
         clearTimeout(longPressTimer);
         if (!kindleSel) {
@@ -2749,6 +2781,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
     };
 
     const onTouchStart = (e) => {
+        setInputMode('touch');
         clearTimeout(longPressTimer);
         touchMulti = e.touches.length > 1;
         if (touchMulti) return;
@@ -2940,6 +2973,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         document.removeEventListener('visibilitychange', onVisibilityChange);
         document.removeEventListener('fullscreenchange', onFullscreenChange);
         document.removeEventListener('selectionchange', onSelectionChange);
+        document.removeEventListener('mouseup', onDocumentMouseUp);
         window.__booklyFlushProgress = null;
         window.__booklyReaderBack = null;
         window.__booklyVolumeKey = null;

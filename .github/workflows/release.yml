@@ -121,9 +121,11 @@ jobs:
           [ "$APP_CODE" = "403" ]
 
   build-and-release-android:
-    name: Android-APK bauen & auf bookly-releases veröffentlichen
+    name: Android-APK bauen & als GitHub Release veröffentlichen
     needs: [test, deploy-web]
     if: ${{ always() && needs.test.result == 'success' && (needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -190,7 +192,7 @@ jobs:
           SHA256="$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')"
           NOTES="$(git log -n 5 --pretty=format:'- %s' | tr -d '\r')"
           PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          APK_URL="https://github.com/roteweste-cloud/bookly-releases/releases/download/${TAG}/${APK_NAME}"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${APK_NAME}"
 
           python3 - "$VER_CODE" "$VER_NAME" "$TAG" "$APK_NAME" "$APK_URL" "$SHA256" "$PUBLISHED_AT" "$NOTES" <<'PY' > dist/release-meta.json
           import json, sys
@@ -210,18 +212,18 @@ jobs:
           cat dist/release-meta.json
           printf '%s\n' "$NOTES" > dist/notes.txt
 
-      - name: GitHub Release auf roteweste-cloud/bookly-releases veröffentlichen
+      - name: GitHub Release auf roteweste-cloud/bookly veröffentlichen
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${{ steps.ver.outputs.tag }}"
           APK_NAME="bookly-${TAG}.apk"
-          if gh release view "$TAG" --repo roteweste-cloud/bookly-releases >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/${APK_NAME}" dist/release-meta.json --repo roteweste-cloud/bookly-releases --clobber
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${APK_NAME}" dist/release-meta.json --repo "${{ github.repository }}" --clobber
           else
             gh release create "$TAG" "dist/${APK_NAME}" dist/release-meta.json \
-              --repo roteweste-cloud/bookly-releases \
+              --repo "${{ github.repository }}" \
               --title "Bookly ${TAG}" \
               --notes-file dist/notes.txt \
               --latest

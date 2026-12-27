@@ -21,12 +21,12 @@ android {
         buildConfigField(
             "String",
             "UPDATE_META_URL",
-            "\"https://github.com/roteweste-cloud/bookly-releases/releases/latest/download/release-meta.json\""
+            "\"https://github.com/roteweste-cloud/bookly/releases/latest/download/release-meta.json\""
         )
         buildConfigField(
             "String",
             "ALLOWED_APK_PREFIX",
-            "\"https://github.com/roteweste-cloud/bookly-releases/\""
+            "\"https://github.com/roteweste-cloud/bookly/\""
         )
     }
 

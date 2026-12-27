@@ -416,18 +416,59 @@ final class KindleController
 
     /**
      * POST /api/kindle/library/preview – Vorschau & Deduplizierung für den Amazon-Kindle-Bibliotheks-Sync.
+     * Unterstützt:
+     *  1) Direktes Amazon-JSON von lesen.amazon.de/kindle-library/search (itemsList + paginationToken)
+     *  2) Gespeicherte HTML-Seite von lesen.amazon.de/kindle-library (Strg+S)
+     *  3) Bookly-JSON ({ books: [...] }) oder JSON-Array
      */
     public static function previewLibrarySync(): never
     {
         $user = Auth::requireUser();
-        $body = Http::jsonBody();
-        $rawBooks = $body['books'] ?? null;
-        if (!is_array($rawBooks) && isset($body['json']) && is_string($body['json'])) {
-            $decoded = json_decode($body['json'], true);
-            $rawBooks = is_array($decoded['books'] ?? null) ? $decoded['books'] : (is_array($decoded) ? $decoded : null);
+        $rawText = '';
+        $rawBooks = null;
+        $nextToken = '';
+
+        if (!empty($_FILES['file']) && is_uploaded_file($_FILES['file']['tmp_name'])) {
+            if ((int)$_FILES['file']['size'] > 15 * 1024 * 1024) {
+                Http::error('Die Import-Datei ist zu groß (max. 15 MB).', 413);
+            }
+            $rawText = (string)file_get_contents($_FILES['file']['tmp_name']);
+        } else {
+            $body = Http::jsonBody();
+            if (is_array($body['books'] ?? null)) {
+                $rawBooks = $body['books'];
+            } elseif (is_array($body['itemsList'] ?? null)) {
+                $rawBooks = $body['itemsList'];
+                $nextToken = trim((string)($body['paginationToken'] ?? ''));
+            } elseif (isset($body['raw']) && is_string($body['raw'])) {
+                $rawText = $body['raw'];
+            } elseif (isset($body['json']) && is_string($body['json'])) {
+                $rawText = $body['json'];
+            }
         }
+
+        if ($rawBooks === null && trim($rawText) !== '') {
+            $trimmed = ltrim($rawText, "\xEF\xBB\xBF \t\r\n");
+            if (str_starts_with($trimmed, '{') || str_starts_with($trimmed, '[')) {
+                $decoded = json_decode($trimmed, true);
+                if (is_array($decoded)) {
+                    if (is_array($decoded['itemsList'] ?? null)) {
+                        $rawBooks = $decoded['itemsList'];
+                        $nextToken = trim((string)($decoded['paginationToken'] ?? ''));
+                    } elseif (is_array($decoded['books'] ?? null)) {
+                        $rawBooks = $decoded['books'];
+                        $nextToken = trim((string)($decoded['paginationToken'] ?? ''));
+                    } else {
+                        $rawBooks = $decoded;
+                    }
+                }
+            } elseif (str_contains(strtolower($trimmed), '<html') || str_contains($trimmed, 'library-item-option-')) {
+                $rawBooks = self::parseKindleLibraryHtml($trimmed);
+            }
+        }
+
         if (!is_array($rawBooks) || $rawBooks === []) {
-            Http::error('Keine Amazon-Kindle-Bücher im Import gefunden.', 422);
+            Http::error('Keine Amazon-Kindle-Bücher erkannt. Bitte das JSON von lesen.amazon.de oder die gespeicherte HTML-Seite (Strg+S) verwenden.', 422);
         }
 
         $pdo = Database::pdo();
@@ -461,13 +502,13 @@ final class KindleController
             if (!is_array($row)) {
                 continue;
             }
-            $title = trim((string)($row['title'] ?? ''));
+            $title = self::cleanAmazonTitle((string)($row['title'] ?? ''));
             if ($title === '') {
                 continue;
             }
-            $author = trim((string)($row['author'] ?? ''));
+            $author = self::cleanAmazonAuthors($row['authors'] ?? ($row['author'] ?? ''));
             $rawAsin = trim((string)($row['asin'] ?? $row['external_asin'] ?? ''));
-            $rawUrl = trim((string)($row['url'] ?? $row['external_url'] ?? ''));
+            $rawUrl = trim((string)($row['webReaderUrl'] ?? $row['read_url'] ?? $row['url'] ?? $row['external_url'] ?? ''));
             $asin = BookIngestService::extractAsin($rawAsin !== '' ? $rawAsin : $rawUrl);
             if ($asin !== '') {
                 if (isset($seenAsins[$asin])) {
@@ -476,10 +517,11 @@ final class KindleController
                 $seenAsins[$asin] = true;
             }
             $readUrl = BookIngestService::normalizeKindleUrl($rawUrl, $asin);
-            $coverUrl = trim((string)($row['cover_url'] ?? $row['cover'] ?? ''));
+            $coverUrl = trim((string)($row['cover_url'] ?? $row['productUrl'] ?? $row['cover'] ?? ''));
             if ($coverUrl !== '' && !preg_match('/^https?:\/\//i', $coverUrl)) {
                 $coverUrl = '';
             }
+            $isSample = strtoupper((string)($row['resourceType'] ?? '')) === 'EBOOK_SAMPLE' || !empty($row['is_sample']);
 
             $matched = ($asin !== '' && isset($byAsin[$asin])) ? $byAsin[$asin] : null;
             if ($matched === null) {
@@ -501,6 +543,7 @@ final class KindleController
                 'author' => mb_substr($author, 0, 250),
                 'cover_url' => mb_substr($coverUrl, 0, 500),
                 'read_url' => $readUrl,
+                'is_sample' => $isSample,
                 'status' => $status,
                 'matched_book_id' => $matched ? (int)$matched['id'] : null,
                 'matched_book_title' => $matched ? (string)$matched['title'] : null,
@@ -511,8 +554,86 @@ final class KindleController
         Http::json([
             'ok' => true,
             'can_create_books' => $user['role'] === 'admin' || $user['can_upload'],
+            'next_token' => $nextToken,
             'books' => $items,
         ]);
+    }
+
+    /**
+     * Bereinigt Amazon-Titel (z. B. entfernt "(German Edition)" am Ende).
+     */
+    public static function cleanAmazonTitle(string $title): string
+    {
+        $t = trim(preg_replace('/\s+/u', ' ', $title) ?? $title);
+        $t = preg_replace('/\s*\((?:German|English|Kindle)\s+Edition\)\s*$/iu', '', $t) ?? $t;
+        return trim($t);
+    }
+
+    /**
+     * Wandelt Amazons Autorenformat ["Droste, Julian:Gaschler, Christian:"] in "Julian Droste, Christian Gaschler" um.
+     * @param mixed $raw
+     */
+    public static function cleanAmazonAuthors(mixed $raw): string
+    {
+        $parts = [];
+        $list = is_array($raw) ? $raw : [(string)$raw];
+        foreach ($list as $entry) {
+            foreach (explode(':', (string)$entry) as $seg) {
+                $seg = trim($seg, " \t\n\r\0\x0B;,");
+                if ($seg === '') {
+                    continue;
+                }
+                if (str_contains($seg, ',')) {
+                    [$last, $first] = array_map('trim', explode(',', $seg, 2));
+                    $seg = ($first !== '' && $last !== '') ? "{$first} {$last}" : trim($seg, ', ');
+                }
+                $parts[] = $seg;
+            }
+        }
+        return implode(', ', array_values(array_unique($parts)));
+    }
+
+    /**
+     * Parst eine per Strg+S gespeicherte HTML-Seite von lesen.amazon.de/kindle-library.
+     * @return array<int, array<string, mixed>>
+     */
+    public static function parseKindleLibraryHtml(string $html): array
+    {
+        $prev = libxml_use_internal_errors(true);
+        $dom = new \DOMDocument('1.0', 'UTF-8');
+        $dom->loadHTML('<?xml encoding="utf-8" ?>' . $html, LIBXML_NONET);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+
+        $xp = new \DOMXPath($dom);
+        $items = [];
+        foreach ($xp->query('//li[starts-with(@id, "library-item-option-")]') ?: [] as $li) {
+            /** @var \DOMElement $li */
+            $id = (string)$li->getAttribute('id');
+            $isSample = str_contains($id, 'sample-main-');
+            if (!preg_match('/([A-Z0-9]{10})$/i', $id, $m)) {
+                continue;
+            }
+            $asin = strtoupper($m[1]);
+            $titleNode = $xp->query('.//*[starts-with(@id, "title-")]', $li)?->item(0);
+            $authorNode = $xp->query('.//*[starts-with(@id, "author-")]', $li)?->item(0);
+            $imgNode = $xp->query('.//img', $li)?->item(0);
+            $title = trim($titleNode ? $titleNode->textContent : ($imgNode instanceof \DOMElement ? $imgNode->getAttribute('alt') : ''));
+            if ($title === '') {
+                continue;
+            }
+            $author = trim($authorNode ? $authorNode->textContent : '');
+            $cover = $imgNode instanceof \DOMElement ? trim($imgNode->getAttribute('src')) : '';
+            $items[] = [
+                'asin' => $asin,
+                'title' => $title,
+                'author' => str_replace(';', ':', $author),
+                'cover_url' => $cover,
+                'webReaderUrl' => 'https://lesen.amazon.de/?asin=' . $asin,
+                'is_sample' => $isSample,
+            ];
+        }
+        return $items;
     }
 
     /**

@@ -27,11 +27,16 @@ const STANDARD_CATEGORIES = [
 function getKindleOpenUrl(b) {
     const raw = String(b.external_url || '').trim();
     const asin = String(b.external_asin || '').trim();
-    if (asin && (!raw || /^https?:\/\/(?:www\.)?amazon\.[a-z.]+\/(?:dp|gp\/product)\//i.test(raw) || raw.includes('/kp/embed'))) {
-        return `https://read.amazon.de/?asin=${encodeURIComponent(asin)}`;
+    if (asin && (
+        !raw
+        || /^https?:\/\/(?:www\.)?amazon\.[a-z.]+\/(?:dp|gp\/product)\//i.test(raw)
+        || /^https?:\/\/read\.amazon\.de\/\?asin=/i.test(raw)
+        || raw.includes('/kp/embed')
+    )) {
+        return `https://lesen.amazon.de/?asin=${encodeURIComponent(asin)}`;
     }
     if (raw) return raw;
-    if (asin) return `https://read.amazon.de/?asin=${encodeURIComponent(asin)}`;
+    if (asin) return `https://lesen.amazon.de/?asin=${encodeURIComponent(asin)}`;
     return '';
 }
 
@@ -744,7 +749,7 @@ function openAddBookModal(container) {
             <div class="kindle-warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
                 <div>
                     <strong>Ganze Amazon-Kindle-Bibliothek verknüpfen</strong><br>
-                    Übernehme alle deine gekauften Kindle-Bücher (inkl. Cover &amp; ASIN) mit einem Klick aus <code>read.amazon.de</code>.
+                    Übernehme alle deine gekauften Kindle-Bücher (inkl. Cover &amp; ASIN) direkt aus <code>lesen.amazon.de</code> – ohne Lesezeichen oder Konsole.
                 </div>
                 <button class="btn btn-primary btn-sm" id="btn-open-amazon-sync" type="button">Amazon-Bibliothek synchronisieren</button>
             </div>

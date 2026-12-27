@@ -207,9 +207,14 @@ final class BookIngestService
     {
         $clean = self::sanitizeExternalUrl($rawUrl);
         $effectiveAsin = $asin !== '' ? $asin : self::extractAsin($clean);
-        // Amazon-Produkt- oder Embed-URLs automatisch auf den Kindle Cloud Reader (volles Buch) umbiegen
-        if ($effectiveAsin !== '' && ($clean === '' || preg_match('#^https?://(?:www\.)?amazon\.[a-z.]+/(?:dp|gp/product)/#i', $clean) || str_contains($clean, '/kp/embed'))) {
-            return 'https://read.amazon.de/?asin=' . rawurlencode($effectiveAsin);
+        // Amazon-Produkt-, Embed- oder veraltete read.amazon.de-URLs auf lesen.amazon.de (volles Buch) umbiegen
+        if ($effectiveAsin !== '' && (
+            $clean === ''
+            || preg_match('#^https?://(?:www\.)?amazon\.[a-z.]+/(?:dp|gp/product)/#i', $clean)
+            || preg_match('#^https?://read\.amazon\.de/\?asin=#i', $clean)
+            || str_contains($clean, '/kp/embed')
+        )) {
+            return 'https://lesen.amazon.de/?asin=' . rawurlencode($effectiveAsin);
         }
         return $clean;
     }

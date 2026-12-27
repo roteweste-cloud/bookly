@@ -6,7 +6,8 @@ const FORMAT_HINT = {
 };
 
 const AMAZON_PDOC_URL = 'https://www.amazon.de/hz/mycd/preferences/myx#/home/settings/pdoc';
-const AMAZON_READER_LIBRARY_URL = 'https://read.amazon.de/kindle-library';
+const AMAZON_READER_LIBRARY_URL = 'https://lesen.amazon.de/kindle-library';
+const AMAZON_SEARCH_BASE = 'https://lesen.amazon.de/kindle-library/search?libraryType=BOOKS&sortType=title&querySize=50';
 
 async function loadConfig() {
     return api('/api/kindle/config');
@@ -191,99 +192,47 @@ export async function openKindleDevicesModal(onDone = null) {
     });
 }
 
-function buildAmazonSyncBookmarklet() {
-    // Läuft direkt auf read.amazon.de/kindle-library in der eingeloggten Browser-Session (100 % same-origin, kein Passwort in Bookly)
-    const code = `(async()=>{
-if(!/read\\.amazon\\./i.test(location.hostname)){
-  if(confirm('Dieses Lesezeichen funktioniert auf deiner Amazon Kindle-Bibliothek (read.amazon.de). Jetzt öffnen?')){
-    location.href='${AMAZON_READER_LIBRARY_URL}';
-  }
-  return;
-}
-const books=[],seen=new Set();
-const add=(asin,title,author,cover)=>{
-  const a=String(asin||'').trim().toUpperCase();
-  const t=String(title||'').trim();
-  if(!t||(a&&seen.has(a)))return;
-  if(a)seen.add(a);
-  books.push({asin:a,title:t,author:String(author||'').trim(),cover_url:String(cover||'').trim()});
-};
-try{
-  let token='';
-  for(let p=0;p<15;p++){
-    const u=location.origin+'/kindle-library/search?libraryType=BOOKS&sortType=recency&querySize=50'+(token?'&paginationToken='+encodeURIComponent(token):'');
-    const r=await fetch(u,{credentials:'include'});
-    if(!r.ok)break;
-    const d=await r.json();
-    for(const it of (d.itemsList||[])){
-      const au=Array.isArray(it.authors)?it.authors.map(x=>String(x).replace(/:$/,'').trim()).filter(Boolean).join(', '):(it.author||'');
-      add(it.asin,it.title,au,it.productUrl||it.coverUrl||'');
-    }
-    if(!d.paginationToken)break;
-    token=d.paginationToken;
-  }
-}catch(e){}
-if(books.length===0){
-  document.querySelectorAll('[data-asin],li[id^="library-item-"]').forEach(el=>{
-    const asin=el.getAttribute('data-asin')||(el.id||'').replace(/^library-item-/,'');
-    const img=el.querySelector('img');
-    const t=(el.querySelector('[id^="title-"],.title,[data-testid="title"]')?.textContent||img?.alt||'').trim();
-    const au=(el.querySelector('[id^="author-"],.author,[data-testid="author"]')?.textContent||'').trim();
-    add(asin,t,au,img?.src||'');
-  });
-}
-const json=JSON.stringify({source:'amazon-kindle-library',exported_at:new Date().toISOString(),books},null,2);
-const old=document.getElementById('bookly-kindle-sync-box');if(old)old.remove();
-const box=document.createElement('div');
-box.id='bookly-kindle-sync-box';
-box.style.cssText='position:fixed;top:18px;right:18px;z-index:2147483647;background:#1b1a18;color:#f5f1e8;padding:16px 18px;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.45);font-family:system-ui,sans-serif;max-width:340px;font-size:13px;line-height:1.45';
-box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:6px">Bookly Kindle-Sync</div><div style="margin-bottom:12px">'+books.length+' Amazon-Kindle-Bücher gefunden.</div><div style="display:flex;gap:8px;flex-wrap:wrap"><button id="bk-cp" style="background:#8C4A32;color:#fff;border:0;padding:7px 12px;border-radius:7px;cursor:pointer;font-weight:600">JSON kopieren</button><button id="bk-dl" style="background:#333;color:#fff;border:0;padding:7px 12px;border-radius:7px;cursor:pointer">Datei speichern</button><button id="bk-x" style="background:transparent;color:#bbb;border:1px solid #444;padding:7px 10px;border-radius:7px;cursor:pointer">✕</button></div>';
-document.body.appendChild(box);
-box.querySelector('#bk-x').onclick=()=>box.remove();
-box.querySelector('#bk-cp').onclick=async()=>{try{await navigator.clipboard.writeText(json);box.querySelector('#bk-cp').textContent='Kopiert ✓';}catch{prompt('Kopiere diesen Text (Strg+C):',json);}};
-box.querySelector('#bk-dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([json],{type:'application/json'}));a.download='kindle-library.json';a.click();};
-})();`;
-    return 'javascript:' + encodeURIComponent(code.replace(/\n\s*/g, ''));
-}
-
 export function openKindleLibrarySyncModal(onImported = null) {
-    const bookmarkletHref = buildAmazonSyncBookmarklet();
-    let previewItems = [];
+    const collected = new Map(); // key (asin or title|author) -> item
+    let nextToken = '';
+    let includeSamples = false;
+
+    const amazonUrl = () => nextToken
+        ? `${AMAZON_SEARCH_BASE}&paginationToken=${encodeURIComponent(nextToken)}`
+        : AMAZON_SEARCH_BASE;
+
+    const getVisibleItems = () => [...collected.values()].filter(b => includeSamples || !b.is_sample);
 
     openModal(`
         <div class="modal-header">
-            <h2 class="modal-title">Amazon-Kindle-Bibliothek synchronisieren</h2>
+            <h2 class="modal-title">Amazon-Kindle-Bibliothek importieren</h2>
             <button class="btn btn-ghost btn-sm" id="m-close">✕</button>
         </div>
         <div class="kindle-sync-steps">
             <div class="kindle-sync-step">
                 <span class="kindle-step-num">1</span>
                 <div>
-                    <strong>Einmalig Lesezeichen anlegen:</strong> Ziehe diesen Button in deine Browser-Lesezeichenleiste:
-                    <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                        <a class="btn btn-primary btn-sm kindle-bookmarklet-btn" href="${bookmarkletHref}" title="In die Lesezeichenleiste ziehen">📚 Kindle → Bookly</a>
-                        <button class="btn btn-ghost btn-sm" type="button" id="ksync-copy-snippet">Oder Skript für Konsole kopieren</button>
+                    <strong>Amazon-Bücherliste im Browser öffnen:</strong>
+                    <div class="kindle-muted" style="margin:3px 0 8px">Funktioniert in Edge, Chrome, Firefox &amp; Safari – ohne Erweiterung, ohne Lesezeichen, ohne Konsole. Du musst nur im Browser bei Amazon.de angemeldet sein.</div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <a class="btn btn-primary btn-sm" id="ksync-open-amazon" href="${AMAZON_SEARCH_BASE}" target="_blank" rel="noopener">Amazon-Liste öffnen (Seite 1) ↗</a>
+                        <a class="btn btn-ghost btn-sm" href="${AMAZON_READER_LIBRARY_URL}" target="_blank" rel="noopener">Oder lesen.amazon.de öffnen ↗</a>
                     </div>
                 </div>
             </div>
             <div class="kindle-sync-step">
                 <span class="kindle-step-num">2</span>
                 <div>
-                    <strong>Amazon öffnen &amp; auslesen:</strong> Öffne <a href="${AMAZON_READER_LIBRARY_URL}" target="_blank" rel="noopener">read.amazon.de/kindle-library ↗</a> (du bist dort direkt eingeloggt), klicke auf dein neues Lesezeichen und wähle <em>„JSON kopieren“</em> oder <em>„Datei speichern“</em>.
-                </div>
-            </div>
-            <div class="kindle-sync-step">
-                <span class="kindle-step-num">3</span>
-                <div>
-                    <strong>Hier einfügen oder JSON-Datei auswählen:</strong>
-                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
-                        <input type="file" id="ksync-file" accept=".json,application/json" hidden>
-                        <button class="btn btn-sm" type="button" id="ksync-pick-file">kindle-library.json wählen</button>
-                        <button class="btn btn-sm" type="button" id="ksync-paste-btn">Aus Zwischenablage einfügen</button>
+                    <strong>Text kopieren &amp; hier einfügen</strong> <span class="kindle-muted">(im neuen Amazon-Tab einfach <code>Strg+A</code> → <code>Strg+C</code> drücken)</span>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+                        <button class="btn btn-primary btn-sm" type="button" id="ksync-paste-btn">Aus Zwischenablage einfügen</button>
+                        <input type="file" id="ksync-file" accept=".json,.html,.htm,application/json,text/html" hidden>
+                        <button class="btn btn-sm" type="button" id="ksync-pick-file">Oder Datei wählen (.json / .html)</button>
                     </div>
-                    <textarea class="textarea" id="ksync-json" style="margin-top:8px;min-height:76px;font-family:var(--font-mono);font-size:12px" placeholder='{"books":[{"asin":"B0...","title":"...","author":"..."}]}'></textarea>
-                    <div style="margin-top:8px">
-                        <button class="btn btn-primary btn-sm" type="button" id="ksync-preview-btn">Bücher prüfen &amp; Vorschau laden</button>
+                    <textarea class="textarea" id="ksync-json" style="margin-top:8px;min-height:66px;font-family:var(--font-mono);font-size:12px" placeholder="Alternativ hier mit Strg+V einfügen…"></textarea>
+                    <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <button class="btn btn-sm" type="button" id="ksync-preview-btn">Hinzufügen &amp; prüfen</button>
+                        <span id="ksync-next-hint" class="kindle-muted"></span>
                     </div>
                 </div>
             </div>
@@ -292,9 +241,14 @@ export function openKindleLibrarySyncModal(onImported = null) {
         <div id="ksync-preview-area" style="display:none;margin-top:14px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
                 <strong id="ksync-summary"></strong>
-                <label class="checkbox-row" style="font-size:12.5px">
-                    <input type="checkbox" id="ksync-select-all" checked> Alle neuen auswählen
-                </label>
+                <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+                    <label class="checkbox-row" style="font-size:12.5px">
+                        <input type="checkbox" id="ksync-show-samples"> Leseproben anzeigen
+                    </label>
+                    <label class="checkbox-row" style="font-size:12.5px">
+                        <input type="checkbox" id="ksync-select-all" checked> Alle neuen auswählen
+                    </label>
+                </div>
             </div>
             <div id="ksync-list" class="kindle-sync-list"></div>
             <div class="modal-footer" style="margin-top:12px">
@@ -305,98 +259,126 @@ export function openKindleLibrarySyncModal(onImported = null) {
         wide: true,
         onMount(modal) {
             modal.querySelector('#m-close').onclick = closeModal;
-            modal.querySelector('.kindle-bookmarklet-btn').addEventListener('click', (e) => {
-                e.preventDefault();
-                toast('Ziehe diesen Button per Drag & Drop in deine Browser-Lesezeichenleiste.');
-            });
-            modal.querySelector('#ksync-copy-snippet').onclick = async () => {
-                const raw = decodeURIComponent(bookmarkletHref.replace(/^javascript:/, ''));
-                try {
-                    await navigator.clipboard.writeText(raw);
-                    toast('Skript kopiert – auf read.amazon.de in der Konsole (F12) einfügen.');
-                } catch {
-                    toast('Kopieren nicht möglich – bitte Lesezeichen verwenden.');
-                }
-            };
-
             const jsonEl = modal.querySelector('#ksync-json');
             const fileEl = modal.querySelector('#ksync-file');
-            modal.querySelector('#ksync-pick-file').onclick = () => fileEl.click();
-            fileEl.onchange = async () => {
-                const f = fileEl.files?.[0];
-                if (!f) return;
-                jsonEl.value = await f.text();
-                runPreview();
-            };
-            modal.querySelector('#ksync-paste-btn').onclick = async () => {
-                try {
-                    const txt = await navigator.clipboard.readText();
-                    if (txt) {
-                        jsonEl.value = txt;
-                        runPreview();
-                    }
-                } catch {
-                    toast('Bitte JSON mit Strg+V in das Textfeld einfügen.');
-                    jsonEl.focus();
-                }
+            const openBtn = modal.querySelector('#ksync-open-amazon');
+            const nextHint = modal.querySelector('#ksync-next-hint');
+
+            const renderPreview = () => {
+                const all = [...collected.values()];
+                const visible = getVisibleItems();
+                const sampleCount = all.filter(b => b.is_sample).length;
+                const newCount = visible.filter(b => b.status === 'new').length;
+                const enrichCount = visible.filter(b => b.status === 'enrich').length;
+                const existsCount = visible.filter(b => b.status === 'exists').length;
+                modal.querySelector('#ksync-summary').textContent =
+                    `${visible.length} Bücher: ${newCount} neu · ${enrichCount} ergänzbar · ${existsCount} bereits im Regal`
+                    + (sampleCount > 0 && !includeSamples ? ` (${sampleCount} Leseproben ausgeblendet)` : '');
+                const list = modal.querySelector('#ksync-list');
+                list.innerHTML = visible.map((b, i) => `
+                    <label class="kindle-sync-row">
+                        <input type="checkbox" data-ksync-idx="${i}" ${b.status !== 'exists' && !b.is_sample ? 'checked' : ''}>
+                        ${b.cover_url ? `<img src="${esc(b.cover_url)}" alt="" class="kindle-sync-thumb">` : '<span class="kindle-sync-thumb"></span>'}
+                        <span style="min-width:0;flex:1">
+                            <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.title)}</strong>
+                            <span class="kindle-muted">${esc(b.author || 'Unbekannter Autor')}${b.asin ? ` · ${esc(b.asin)}` : ''}${b.is_sample ? ' · Leseprobe' : ''}</span>
+                        </span>
+                        <span class="status-chip ${b.status === 'new' ? 'status-active' : 'status-pending'}">
+                            ${b.status === 'new' ? 'Neu' : (b.status === 'enrich' ? 'Cover/ASIN ergänzen' : 'Im Regal')}
+                        </span>
+                    </label>
+                `).join('');
+                modal.querySelector('#ksync-preview-area').style.display = 'block';
             };
 
-            const runPreview = async () => {
-                const raw = jsonEl.value.trim();
-                if (!raw) {
-                    toast('Bitte zuerst JSON einfügen oder eine Datei wählen.');
+            const ingestResponse = (res) => {
+                for (const b of (res.books || [])) {
+                    const key = b.asin || `${b.title}|${b.author}`.toLowerCase();
+                    if (!collected.has(key)) collected.set(key, b);
+                }
+                nextToken = res.next_token || '';
+                if (nextToken) {
+                    openBtn.href = amazonUrl();
+                    openBtn.textContent = `Nächste Amazon-Seite öffnen (ab #${collected.size + 1}) ↗`;
+                    nextHint.textContent = `Es gibt noch weitere Bücher! Klicke oben auf „Nächste Amazon-Seite öffnen“, kopiere erneut (Strg+A → Strg+C) und füge ein.`;
+                } else {
+                    openBtn.href = AMAZON_SEARCH_BASE;
+                    openBtn.textContent = 'Amazon-Liste öffnen (Seite 1) ↗';
+                    nextHint.textContent = 'Alle Bücher dieser Liste sind erfasst.';
+                }
+                jsonEl.value = '';
+                renderPreview();
+            };
+
+            const runPreviewFromText = async (raw) => {
+                if (!raw.trim()) {
+                    toast('Bitte zuerst Text aus Amazon einfügen oder eine Datei wählen.');
                     return;
                 }
                 const btn = modal.querySelector('#ksync-preview-btn');
                 btn.disabled = true;
                 btn.textContent = 'Wird geprüft…';
                 try {
-                    const res = await api('/api/kindle/library/preview', { method: 'POST', body: { json: raw } });
-                    previewItems = res.books || [];
-                    const newCount = previewItems.filter(b => b.status === 'new').length;
-                    const enrichCount = previewItems.filter(b => b.status === 'enrich').length;
-                    const existsCount = previewItems.filter(b => b.status === 'exists').length;
-                    modal.querySelector('#ksync-summary').textContent =
-                        `${previewItems.length} Bücher erkannt: ${newCount} neu · ${enrichCount} ergänzbar · ${existsCount} bereits im Regal`;
-                    const list = modal.querySelector('#ksync-list');
-                    list.innerHTML = previewItems.map((b, i) => `
-                        <label class="kindle-sync-row">
-                            <input type="checkbox" data-ksync-idx="${i}" ${b.status !== 'exists' ? 'checked' : ''}>
-                            ${b.cover_url ? `<img src="${esc(b.cover_url)}" alt="" class="kindle-sync-thumb">` : '<span class="kindle-sync-thumb"></span>'}
-                            <span style="min-width:0;flex:1">
-                                <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.title)}</strong>
-                                <span class="kindle-muted">${esc(b.author || 'Unbekannter Autor')}${b.asin ? ` · ASIN ${esc(b.asin)}` : ''}</span>
-                            </span>
-                            <span class="status-chip ${b.status === 'new' ? 'status-active' : 'status-pending'}">
-                                ${b.status === 'new' ? 'Neu' : (b.status === 'enrich' ? 'Cover/ASIN ergänzen' : 'Im Regal')}
-                            </span>
-                        </label>
-                    `).join('');
-                    modal.querySelector('#ksync-preview-area').style.display = 'block';
+                    const res = await api('/api/kindle/library/preview', { method: 'POST', body: { raw } });
+                    ingestResponse(res);
                 } catch (err) {
                     toast(err.message, 5000);
                 } finally {
                     btn.disabled = false;
-                    btn.textContent = 'Bücher prüfen & Vorschau laden';
+                    btn.textContent = 'Hinzufügen & prüfen';
                 }
             };
 
-            modal.querySelector('#ksync-preview-btn').onclick = runPreview;
+            modal.querySelector('#ksync-pick-file').onclick = () => fileEl.click();
+            fileEl.onchange = async () => {
+                const f = fileEl.files?.[0];
+                if (!f) return;
+                const fd = new FormData();
+                fd.append('file', f);
+                try {
+                    const res = await api('/api/kindle/library/preview', { method: 'POST', body: fd, isFormData: true });
+                    ingestResponse(res);
+                } catch (err) {
+                    toast(err.message, 5000);
+                }
+                fileEl.value = '';
+            };
+
+            modal.querySelector('#ksync-paste-btn').onclick = async () => {
+                try {
+                    const txt = await navigator.clipboard.readText();
+                    if (txt && txt.trim()) {
+                        await runPreviewFromText(txt);
+                        return;
+                    }
+                } catch { /* fallback to manual paste */ }
+                toast('Bitte mit Strg+V in das Textfeld einfügen und „Hinzufügen & prüfen“ klicken.');
+                jsonEl.focus();
+            };
+
+            modal.querySelector('#ksync-preview-btn').onclick = () => runPreviewFromText(jsonEl.value);
+            modal.querySelector('#ksync-show-samples').onchange = (e) => {
+                includeSamples = e.target.checked;
+                renderPreview();
+            };
             modal.querySelector('#ksync-select-all').onchange = (e) => {
+                const visible = getVisibleItems();
                 modal.querySelectorAll('[data-ksync-idx]').forEach(cb => {
-                    const item = previewItems[+cb.dataset.ksyncIdx];
+                    const item = visible[+cb.dataset.ksyncIdx];
                     if (item && item.status !== 'exists') cb.checked = e.target.checked;
                 });
             };
+
             modal.querySelector('#ksync-import-btn').onclick = async (e) => {
-                const selected = [...modal.querySelectorAll('[data-ksync-idx]:checked')].map(cb => previewItems[+cb.dataset.ksyncIdx]);
+                const visible = getVisibleItems();
+                const selected = [...modal.querySelectorAll('[data-ksync-idx]:checked')].map(cb => visible[+cb.dataset.ksyncIdx]);
                 if (selected.length === 0) {
                     toast('Bitte mindestens ein Buch auswählen.');
                     return;
                 }
                 const btn = e.currentTarget;
                 btn.disabled = true;
-                btn.textContent = `Importiere ${selected.length} Bücher…`;
+                btn.textContent = `Importiere ${selected.length} Bücher (inkl. Cover)…`;
                 try {
                     const res = await api('/api/kindle/library/import', { method: 'POST', body: { books: selected, enrich_existing: true } });
                     toast(`Amazon-Sync fertig: ${res.created} neu, ${res.enriched} ergänzt.`, 5000);

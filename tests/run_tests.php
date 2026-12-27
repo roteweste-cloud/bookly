@@ -328,7 +328,7 @@ $kindleBook = BookIngestService::createKindleCatalogBook($aliceId, [
 assertTrue(
     $kindleBook['format'] === 'kindle'
         && $kindleBook['external_asin'] === 'B004L9LH8S'
-        && str_contains((string)$kindleBook['external_url'], 'read.amazon.de/?asin=B004L9LH8S'),
+        && str_contains((string)$kindleBook['external_url'], 'lesen.amazon.de/?asin=B004L9LH8S'),
     'Kindle-Katalog-Buch erzeugt mit ASIN, automatischem Cloud-Reader-Link & Sichtbarkeit'
 );
 $kindleTags = json_decode((string)$kindleBook['tags_json'], true);
@@ -397,9 +397,17 @@ assertTrue(
 
 // Amazon-Produkt-URL Normalisierung auf Kindle Cloud Reader (volles Buch)
 assertTrue(
-    BookIngestService::normalizeKindleUrl('https://www.amazon.de/dp/B08XYZ1234/ref=sr_1_1') === 'https://read.amazon.de/?asin=B08XYZ1234',
-    'Amazon-Produkt-URL wird automatisch auf read.amazon.de/?asin=... normalisiert'
+    BookIngestService::normalizeKindleUrl('https://www.amazon.de/dp/B08XYZ1234/ref=sr_1_1') === 'https://lesen.amazon.de/?asin=B08XYZ1234',
+    'Amazon-Produkt-URL wird automatisch auf lesen.amazon.de/?asin=... normalisiert'
 );
+assertTrue(
+    \Bookly\Controllers\KindleController::cleanAmazonTitle('Bullshit Jobs (German Edition)') === 'Bullshit Jobs'
+        && \Bookly\Controllers\KindleController::cleanAmazonAuthors(['Droste, Julian:Gaschler, Christian:']) === 'Julian Droste, Christian Gaschler',
+    'KindleController bereinigt Amazon-Titel & Nachname-Vorname-Autoren sauber'
+);
+$sampleHtml = '<ul><li id="library-item-option-B0F6N3P4T5"><div id="title-B0F6N3P4T5"><p>Testbuch</p></div><div id="author-B0F6N3P4T5"><p>Andrick, Michael</p></div><img src="https://m.media-amazon.com/images/I/x.jpg"/></li></ul>';
+$parsedHtml = \Bookly\Controllers\KindleController::parseKindleLibraryHtml($sampleHtml);
+assertTrue(count($parsedHtml) === 1 && $parsedHtml[0]['asin'] === 'B0F6N3P4T5' && $parsedHtml[0]['is_sample'] === false, 'KindleController parst gespeicherte lesen.amazon.de HTML-Seite');
 
 // Nachträgliches Hochladen einer E-Book-Datei zu einem bestehenden Amazon-Kindle-Buch
 $pdo->prepare("INSERT INTO highlights (uuid, user_id, book_id, chapter_index, start_offset, end_offset, quote_exact, quote_prefix, quote_suffix, color, note, created_at, updated_at) VALUES (?, ?, ?, 0, 0, 0, ?, '', 'Kindle', 'sand', 'Lieblingssatz', ?, ?)")
@@ -410,7 +418,7 @@ assertTrue(
     $attachRes['format'] === 'epub'
         && $upgradedKindle['format'] === 'epub'
         && $upgradedKindle['external_asin'] === 'B004L9LH8S'
-        && str_contains((string)$upgradedKindle['external_url'], 'read.amazon.de/?asin=B004L9LH8S')
+        && str_contains((string)$upgradedKindle['external_url'], 'lesen.amazon.de/?asin=B004L9LH8S')
         && (int)$upgradedKindle['chapter_count'] >= 1
         && $attachRes['reanchored_highlights'] === 1,
     'attachFileToBook rüstet Amazon-Buch mit EPUB auf, erhält ASIN/URL/Metadaten & verankert Kindle-Markierungen'

@@ -281,6 +281,11 @@ export function openAusklangOverlay({ slot, book, highlights, sessionSec, onClos
         </div>
     `;
 
+    const dismissAusklang = () => {
+        slot.innerHTML = '';
+        if (onClose) onClose();
+    };
+
     const saveRefl = async () => {
         const val = slot.querySelector('#r-ausklang-reflection')?.value || '';
         if (state.user) {
@@ -291,6 +296,9 @@ export function openAusklangOverlay({ slot, book, highlights, sessionSec, onClos
         }
     };
 
+    slot.querySelector('#r-ausklang')?.addEventListener('click', (e) => {
+        if (e.target.id === 'r-ausklang') dismissAusklang();
+    });
     slot.querySelector('#r-ausklang-feedback')?.addEventListener('click', async () => {
         await saveRefl();
         slot.innerHTML = '';
@@ -314,8 +322,5 @@ export function openAusklangOverlay({ slot, book, highlights, sessionSec, onClos
         slot.innerHTML = '';
         navigate(`#/read/${nextInSeries.id}`);
     });
-    slot.querySelector('#r-ausklang-stay').onclick = () => {
-        slot.innerHTML = '';
-        if (onClose) onClose();
-    };
+    slot.querySelector('#r-ausklang-stay').onclick = dismissAusklang;
 }

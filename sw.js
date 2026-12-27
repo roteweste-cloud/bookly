@@ -1,5 +1,5 @@
 // Bookly – Offline-fähiger PWA Service Worker (App-Shell, JS-Module, CSS & Fonts)
-const CACHE_NAME = 'bookly-shell-v8';
+const CACHE_NAME = 'bookly-shell-v9';
 const AUDIO_CACHE_NAME = 'bookly-audio-v1';
 const STATIC_URLS = [
     './',
@@ -14,6 +14,7 @@ const STATIC_URLS = [
     './assets/js/api.js',
     './assets/js/library.js',
     './assets/js/reader.js',
+    './assets/js/page-overview.js',
     './assets/js/highlights.js',
     './assets/js/admin.js',
     './assets/js/typography.js',

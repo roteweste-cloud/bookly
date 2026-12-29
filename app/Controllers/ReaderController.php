@@ -118,15 +118,27 @@ final class ReaderController
         $pdfPage = max(1, (int)($body['pdf_page'] ?? 1));
         $progress = max(0.0, min(1.0, (float)($body['progress'] ?? 0.0)));
         $resetMax = !empty($body['reset_max']);
+        $hasAudioTime = array_key_exists('audio_time_sec', $body) && is_numeric($body['audio_time_sec']);
+        $audioTimeSec = $hasAudioTime ? max(0.0, (float)$body['audio_time_sec']) : null;
+        $lastMode = isset($body['last_mode']) && in_array($body['last_mode'], ['read', 'listen'], true)
+            ? (string)$body['last_mode']
+            : null;
         $now = Bootstrap::now();
 
         $pdo = Database::pdo();
         $stmt = $pdo->prepare(
-            'SELECT status, started_at, max_chapter_index, max_char_offset, max_pdf_page, max_progress
+            'SELECT status, started_at, max_chapter_index, max_char_offset, max_pdf_page, max_progress, audio_time_sec, last_mode
              FROM user_book_state WHERE user_id = ? AND book_id = ?'
         );
         $stmt->execute([$user['id'], $bookId]);
         $existing = $stmt->fetch();
+
+        $effectiveAudioTime = $audioTimeSec !== null
+            ? $audioTimeSec
+            : ($existing ? (float)($existing['audio_time_sec'] ?? 0.0) : 0.0);
+        $effectiveLastMode = $lastMode !== null
+            ? $lastMode
+            : ($existing ? (string)($existing['last_mode'] ?? 'read') : 'read');
 
         $maxChapterIndex = $chapterIndex;
         $maxCharOffset = $charOffset;
@@ -168,11 +180,13 @@ final class ReaderController
                 'UPDATE user_book_state
                  SET status = ?, chapter_index = ?, char_offset = ?, pdf_page = ?, progress = ?,
                      max_chapter_index = ?, max_char_offset = ?, max_pdf_page = ?, max_progress = ?,
+                     audio_time_sec = ?, last_mode = ?,
                      last_read_at = ?, started_at = COALESCE(started_at, ?), updated_at = ?
                  WHERE user_id = ? AND book_id = ?'
             )->execute([
                 $status, $chapterIndex, $charOffset, $pdfPage, $progress,
                 $maxChapterIndex, $maxCharOffset, $maxPdfPage, $maxProgress,
+                $effectiveAudioTime, $effectiveLastMode,
                 $now, $now, $now, $user['id'], $bookId
             ]);
         } else {
@@ -180,11 +194,13 @@ final class ReaderController
                 'INSERT INTO user_book_state (
                      user_id, book_id, status, chapter_index, char_offset, pdf_page, progress,
                      max_chapter_index, max_char_offset, max_pdf_page, max_progress,
+                     audio_time_sec, last_mode,
                      last_read_at, started_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             )->execute([
                 $user['id'], $bookId, $status, $chapterIndex, $charOffset, $pdfPage, $progress,
                 $maxChapterIndex, $maxCharOffset, $maxPdfPage, $maxProgress,
+                $effectiveAudioTime, $effectiveLastMode,
                 $now, $now, $now
             ]);
         }
@@ -197,6 +213,8 @@ final class ReaderController
             'max_char_offset' => $maxCharOffset,
             'max_pdf_page' => $maxPdfPage,
             'max_progress' => $maxProgress,
+            'audio_time_sec' => $effectiveAudioTime,
+            'last_mode' => $effectiveLastMode,
         ]);
     }
 
@@ -520,9 +538,12 @@ final class ReaderController
         BookController::findAuthorizedBook($bookId, $user);
 
         $body = Http::jsonBody();
+        $mode = isset($body['mode']) && in_array($body['mode'], ['read', 'listen'], true)
+            ? (string)$body['mode']
+            : 'read';
         $durationSec = max(10, min(14400, (int)($body['duration_sec'] ?? 0)));
         $wordsRead = max(0, min(200000, (int)($body['words_read'] ?? 0)));
-        $wpm = ($durationSec >= 20 && $wordsRead >= 20)
+        $wpm = ($mode === 'read' && $durationSec >= 20 && $wordsRead >= 20)
             ? (int)round($wordsRead / ($durationSec / 60))
             : 0;
         if ($wpm > 800) {
@@ -538,15 +559,15 @@ final class ReaderController
 
         $pdo = Database::pdo();
         $pdo->prepare(
-            'INSERT INTO reading_sessions (user_id, book_id, date_key, duration_sec, words_read, wpm, started_at, ended_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        )->execute([$user['id'], $bookId, $dateKey, $durationSec, $wordsRead, $wpm, $startedAt, $now]);
+            'INSERT INTO reading_sessions (user_id, book_id, date_key, duration_sec, words_read, wpm, mode, started_at, ended_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )->execute([$user['id'], $bookId, $dateKey, $durationSec, $wordsRead, $wpm, $mode, $startedAt, $now]);
 
-        // Medianes persönliches WPM aktualisieren
+        // Medianes persönliches WPM aktualisieren (nur aus echten Lese-Sitzungen, nicht Hörbuch)
         $wStmt = $pdo->prepare(
-            'SELECT wpm FROM reading_sessions
-             WHERE user_id = ? AND wpm BETWEEN 60 AND 650 AND duration_sec >= 25
-             ORDER BY id DESC LIMIT 40'
+            "SELECT wpm FROM reading_sessions
+             WHERE user_id = ? AND mode = 'read' AND wpm BETWEEN 60 AND 650 AND duration_sec >= 25
+             ORDER BY id DESC LIMIT 40"
         );
         $wStmt->execute([$user['id']]);
         $wpms = array_map('intval', $wStmt->fetchAll(\PDO::FETCH_COLUMN));

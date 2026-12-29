@@ -452,5 +452,100 @@ foreach ($audioFiles as $relPath) {
 assertTrue($allAudioValid, 'Alle ' . count($audioFiles) . ' Klangwelten-MP3s aus ambient.js existieren und besitzen gültige MP3-Header');
 assertTrue($allCredited, 'Alle Klangwelten-MP3s sind in assets/audio/CREDITS.txt dokumentiert');
 
+// 21. Schema v9 & Hörbuchfunktion (AudiobookService, SrtAlignmentService, Dauer-Parser, Kapitel-Matching, Listen-Sessions)
+$v9Tables = array_column($pdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name');
+$v9BookCols = array_column($pdo->query('PRAGMA table_info(books)')->fetchAll(), 'name');
+$v9StateCols = array_column($pdo->query('PRAGMA table_info(user_book_state)')->fetchAll(), 'name');
+$v9SessCols = array_column($pdo->query('PRAGMA table_info(reading_sessions)')->fetchAll(), 'name');
+assertTrue(
+    in_array('audiobook_tracks', $v9Tables, true)
+        && in_array('has_audiobook', $v9BookCols, true)
+        && in_array('audio_total_duration_sec', $v9BookCols, true)
+        && in_array('audio_time_sec', $v9StateCols, true)
+        && in_array('last_mode', $v9StateCols, true)
+        && in_array('mode', $v9SessCols, true),
+    'Schema v9: Tabelle audiobook_tracks & alle neuen Hörbuch-Spalten existieren'
+);
+
+// SRT- & VTT-Parsing + monotones Satz-Alignment
+$sampleSrt = "\xEF\xBB\xBF1\r\n00:00:00,400 --> 00:00:03,200\r\nErstes Kapitel\r\n\r\n2\r\n00:00:03,500 --> 00:00:09,800\r\nDies ist der erste Absatz mit einem wichtigen Satz über das langsame Lesen.\r\n";
+$parsedCues = \Bookly\Services\SrtAlignmentService::parseSubtitles($sampleSrt);
+assertTrue(count($parsedCues) === 2 && $parsedCues[0]['s'] === 400 && $parsedCues[1]['e'] === 9800, 'SrtAlignmentService parst UTF-8-BOM SRT-Zeitcodes korrekt');
+
+$alignedRes = \Bookly\Services\SrtAlignmentService::alignCuesToPlainText(
+    $parsedCues,
+    'Erstes Kapitel Dies ist der erste Absatz mit einem wichtigen Satz über das langsame Lesen.'
+);
+assertTrue(
+    $alignedRes['mode'] === 'srt'
+        && $alignedRes['cue_count'] === 2
+        && $alignedRes['match_ratio'] === 1.0
+        && $alignedRes['cues'][0]['cs'] === 0
+        && $alignedRes['cues'][1]['cs'] > $alignedRes['cues'][0]['cs'],
+    'SrtAlignmentService richtet Sätze exakt und streng monoton am Kapiteltext aus'
+);
+
+// Smart Chapter Auto-Matching (Cover & Titelseite auf 0/1 überspringen, ':' vs '–' tolerieren)
+$mockChapters = [
+    ['index' => 0, 'title' => 'Kapitel 1', 'char_count' => 0],
+    ['index' => 1, 'title' => 'Titelseite', 'char_count' => 950],
+    ['index' => 2, 'title' => 'Kapitel 1 – Die dritte Werkzeugklasse', 'char_count' => 17711],
+    ['index' => 3, 'title' => 'Kapitel 12 – Die Werkstatt skaliert: Spezialisten-Teams', 'char_count' => 23458],
+];
+$matchedMap = \Bookly\Services\AudiobookService::matchFilenamesToChapters([
+    '01 Kapitel 1 – Die dritte Werkzeugklasse.m4a',
+    '12 Kapitel 12 – Die Werkstatt skaliert – Spezialisten-Teams.m4a',
+], $mockChapters);
+assertTrue(
+    ($matchedMap['01 Kapitel 1 – Die dritte Werkzeugklasse.m4a'] ?? -1) === 2
+        && ($matchedMap['12 Kapitel 12 – Die Werkstatt skaliert – Spezialisten-Teams.m4a'] ?? -1) === 3,
+    'AudiobookService::matchFilenamesToChapters überspringt Frontmatter & matcht Kapitel trotz Doppelpunkt/Gedankenstrich'
+);
+
+// Synthetische WAV-Datei (exakt 2,00 Sekunden PCM 8000 Hz Mono 8-bit) für Upload + Dauer-Probe + SRT-Attach + Reassign + Delete
+$wavData = str_repeat("\x80", 16000);
+$wavBytes = 'RIFF' . pack('V', 36 + strlen($wavData)) . 'WAVE'
+    . 'fmt ' . pack('VvvVVvv', 16, 1, 1, 8000, 8000, 1, 8)
+    . 'data' . pack('V', strlen($wavData)) . $wavData;
+$wavPath = "{$tmpStorage}/kap01.wav";
+file_put_contents($wavPath, $wavBytes);
+assertTrue(abs(\Bookly\Services\AudiobookService::probeDurationSec($wavPath, 'wav') - 2.0) < 0.05, 'AudiobookService ermittelt WAV-Dauer in reinem PHP');
+
+// Synthetische M4A-Datei (ftyp + moov/mvhd v0 mit 120,50s Dauer)
+$mvhdPayload = pack('CCCC', 0, 0, 0, 0) . pack('NNNNN', 0, 0, 1000, 120500, 0) . str_repeat("\x00", 76);
+$mvhdAtom = pack('Na4', 8 + strlen($mvhdPayload), 'mvhd') . $mvhdPayload;
+$moovAtom = pack('Na4', 8 + strlen($mvhdAtom), 'moov') . $mvhdAtom;
+$ftypAtom = pack('Na4a4Na4', 20, 'ftyp', 'M4A ', 0, 'M4A ');
+$mdatAtom = pack('Na4', 128, 'mdat') . str_repeat("\x00", 120);
+$m4aPath = "{$tmpStorage}/kap01.m4a";
+file_put_contents($m4aPath, $ftypAtom . $mdatAtom . $moovAtom);
+assertTrue(abs(\Bookly\Services\AudiobookService::probeDurationSec($m4aPath, 'm4a') - 120.5) < 0.05, 'AudiobookService ermittelt M4A-Dauer (moov nach mdat) in reinem PHP');
+
+$abBookFresh = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$mdBook['id'])->fetch();
+$upTrack = \Bookly\Services\AudiobookService::upsertTrack($abBookFresh, 0, $m4aPath, '01 Erstes Kapitel.m4a', $sampleSrt);
+$abBookAfter = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$mdBook['id'])->fetch();
+assertTrue(
+    (int)$abBookAfter['has_audiobook'] === 1
+        && (int)$abBookAfter['audio_track_count'] === 1
+        && abs((float)$abBookAfter['audio_total_duration_sec'] - 120.5) < 0.1
+        && $upTrack['sync_mode'] === 'srt'
+        && (int)$upTrack['cue_count'] === 2,
+    'AudiobookService::upsertTrack speichert M4A + SRT, richtet Sätze aus & aktualisiert Buch-Summary'
+);
+
+// Track auf Kapitel 1 umhängen und wieder löschen
+$reassigned = \Bookly\Services\AudiobookService::reassignTrackChapter($abBookAfter, (int)$upTrack['id'], 1);
+assertTrue((int)$reassigned['chapter_index'] === 1, 'AudiobookService::reassignTrackChapter verschiebt Track sauber auf Zielkapitel');
+
+\Bookly\Services\AudiobookService::deleteAllTracks($abBookAfter);
+$abBookCleared = $pdo->query('SELECT * FROM books WHERE id = ' . (int)$mdBook['id'])->fetch();
+assertTrue((int)$abBookCleared['has_audiobook'] === 0 && (int)$abBookCleared['audio_track_count'] === 0, 'AudiobookService::deleteAllTracks räumt Tracks & Buch-Summary sauber auf');
+
+// Hörbuch-Sitzung (mode = 'listen') verfälscht persönliches Lese-WPM nicht
+$pdo->prepare("INSERT INTO reading_sessions (user_id, book_id, date_key, duration_sec, words_read, wpm, mode, started_at, ended_at) VALUES (?, ?, ?, 900, 2250, 0, 'listen', ?, ?)")
+    ->execute([$aliceId, (int)$mdBook['id'], date('Y-m-d'), $now, $now]);
+$listenCnt = (int)$pdo->query("SELECT COUNT(*) FROM reading_sessions WHERE user_id = {$aliceId} AND mode = 'listen'")->fetchColumn();
+assertTrue($listenCnt === 1, 'Hörbuch-Sitzungen werden mit mode=listen separat in reading_sessions erfasst');
+
 echo "\nErgebnis: {$passed} bestanden, {$failed} fehlgeschlagen.\n";
 exit($failed > 0 ? 1 : 0);

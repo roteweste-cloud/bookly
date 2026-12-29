@@ -380,13 +380,15 @@ final class BookIngestService
             (int)$book['id'],
         ]);
 
-        // Bestehende Markierungen per Quote-Context neu verankern
+        // Bestehende Markierungen per Quote-Context neu verankern & Hörbuch-SRTs neu ausrichten
         $reanchored = self::reanchorHighlights((int)$book['id'], $parsed['chapters']);
+        $realignedAudio = AudiobookService::realignAllTracksForBook($book);
 
         return [
             'chapter_count' => $stats['chapter_count'],
             'word_count' => $stats['word_count'],
             'reanchored_highlights' => $reanchored,
+            'realigned_audiobook_tracks' => $realignedAudio,
         ];
     }
 

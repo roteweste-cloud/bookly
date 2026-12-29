@@ -1,11 +1,15 @@
 package de.lireo.bookly
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
@@ -48,7 +52,12 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isImmersive = false
     private var volumeKeyPagingEnabled = false
+    private var audiobookActive = false
+    private var notificationPermRequested = false
     private var lastBackPressMs = 0L
+
+    private val notificationPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* optional */ }
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -84,6 +93,17 @@ class MainActivity : AppCompatActivity() {
 
         updateManager = UpdateManager(this, lifecycleScope)
         autoBrightness = AmbientBrightnessController(this)
+
+        AudiobookForegroundService.commandListener = { action, arg ->
+            runOnUiThread {
+                val safeAct = action.replace("'", "")
+                val safeArg = arg.replace("'", "")
+                webView.evaluateJavascript(
+                    "(function(){ if (typeof window.__booklyAudioCommand === 'function') window.__booklyAudioCommand('$safeAct', '$safeArg'); })()",
+                    null
+                )
+            }
+        }
 
         configureWebView()
         setupBackHandling()
@@ -136,7 +156,10 @@ class MainActivity : AppCompatActivity() {
         )
         CookieManager.getInstance().flush()
         autoBrightness.onPause()
-        webView.onPause()
+        // WebView nur pausieren, wenn kein Hörbuch aktiv läuft – sonst bricht die Hintergrundwiedergabe ab
+        if (!audiobookActive && !AudiobookForegroundService.isAudioPlaying) {
+            webView.onPause()
+        }
         super.onPause()
     }
 
@@ -146,6 +169,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AudiobookForegroundService.commandListener = null
+        stopService(Intent(this, AudiobookForegroundService::class.java))
         CookieManager.getInstance().flush()
         webView.destroy()
         super.onDestroy()
@@ -222,6 +247,9 @@ class MainActivity : AppCompatActivity() {
                 onSetAutoBrightness = { enabled ->
                     runOnUiThread { autoBrightness.setEnabled(enabled) }
                 },
+                onSetAudioPlaybackState = { jsonState ->
+                    runOnUiThread { handleAudioPlaybackState(jsonState) }
+                },
                 lightSensorAvailable = { autoBrightness.hasSensor },
                 systemDark = { isNight(resources.configuration) }
             ),
@@ -284,6 +312,34 @@ class MainActivity : AppCompatActivity() {
                 mimeType = mimeType
             )
         }
+    }
+
+    private fun handleAudioPlaybackState(jsonState: String) {
+        val obj = runCatching { org.json.JSONObject(jsonState) }.getOrNull() ?: return
+        val active = obj.optBoolean("active", false)
+        val playing = obj.optBoolean("playing", false)
+        audiobookActive = active && playing
+
+        if (!active) {
+            stopService(Intent(this, AudiobookForegroundService::class.java))
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermRequested) {
+            val granted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermRequested = true
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val svcIntent = Intent(this, AudiobookForegroundService::class.java).apply {
+            action = AudiobookForegroundService.ACTION_UPDATE
+            putExtra(AudiobookForegroundService.EXTRA_STATE_JSON, jsonState)
+        }
+        ContextCompat.startForegroundService(this, svcIntent)
     }
 
     private fun openPdfNatively(url: String, title: String) {

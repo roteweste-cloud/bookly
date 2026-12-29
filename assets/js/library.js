@@ -1,6 +1,9 @@
 import { api, apiUrl, closeModal, esc, openModal, state, toast } from './api.js';
 import { bindTopbarEvents, navigate, renderTopbar } from './app.js';
 import { cacheBookForOffline, getOfflineBookIds, removeBookFromOffline } from './offline.js';
+import { cacheAudiobookForOffline, getOfflineAudiobookIds, removeAudiobookFromOffline } from './audiobook-offline.js';
+import { mountAudiobookManagerTab } from './audiobook-manager.js';
+import { formatDurationHuman } from './audiobook-sync.js';
 import { openFeedbackModal } from './feedback.js';
 import { openKindleSendModal, openKindleLibrarySyncModal } from './kindle.js';
 
@@ -11,6 +14,7 @@ let selectedTags = new Set(); // lowercase tag keys or '__untagged__'
 let tagMatchMode = 'or'; // or | and
 let searchQuery = '';
 let offlineBookIds = new Set();
+let offlineAudiobookIds = new Set();
 let salonSpark = null;
 let salonSparkMode = 'mixed';
 let salonJournal = null;
@@ -180,14 +184,16 @@ export async function renderLibrary(container) {
 
     salonSparkMode = state.user?.preferences?.spark_mode || 'mixed';
     try {
-        const [res, offIds, sparkRes, jData] = await Promise.all([
+        const [res, offIds, offAudioIds, sparkRes, jData] = await Promise.all([
             api('/api/books'),
             getOfflineBookIds().catch(() => new Set()),
+            getOfflineAudiobookIds().catch(() => new Set()),
             api(`/api/spark?mode=${encodeURIComponent(salonSparkMode)}`).catch(() => ({ spark: null })),
             api('/api/journal').catch(() => null),
         ]);
         state.books = res.books || [];
         offlineBookIds = offIds;
+        offlineAudiobookIds = offAudioIds;
         salonSpark = sparkRes?.spark || null;
         salonJournal = jData;
     } catch (err) {
@@ -205,6 +211,7 @@ function getFilteredBooks() {
         if (currentFilter === 'unread' && b.state.status !== 'unread') return false;
         if (currentFilter === 'finished' && b.state.status !== 'finished') return false;
         if (currentFilter === 'favorites' && !b.state.is_favorite) return false;
+        if (currentFilter === 'audiobooks' && !b.has_audiobook) return false;
         if (currentFilter === 'private' && (b.visibility !== 'private' || b.has_share_link)) return false;
         if (currentFilter === 'shared' && b.visibility === 'private' && !b.has_share_link) return false;
         if (selectedTags.size > 0) {
@@ -287,11 +294,18 @@ function paintLibraryBody(container) {
                     <div class="hero-actions">
                         ${heroBook.format === 'kindle' ? `
                             ${getKindleOpenUrl(heroBook) ? `<a class="btn btn-primary" href="${esc(getKindleOpenUrl(heroBook))}" target="_blank" rel="noopener">${isStarted ? 'Weiterlesen (Amazon ↗)' : 'Jetzt aufschlagen (Amazon ↗)'}</a>` : `<button class="btn btn-primary" data-book-dossier="${heroBook.id}">Details &amp; Link</button>`}
+                        ` : (heroBook.has_audiobook ? `
+                            <button class="btn ${heroBook.state.last_mode === 'listen' ? '' : 'btn-primary'}" data-open-book="${heroBook.id}">
+                                📖 ${isStarted ? 'Weiterlesen' : 'Lesen'}
+                            </button>
+                            <button class="btn ${heroBook.state.last_mode === 'listen' ? 'btn-primary' : ''}" data-open-audio="${heroBook.id}">
+                                🎧 ${isStarted ? 'Weiterhören' : 'Hörbuch'}
+                            </button>
                         ` : `
                             <button class="btn btn-primary" data-open-book="${heroBook.id}">
                                 ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
                             </button>
-                        `}
+                        `)}
                         <button class="btn" data-book-dossier="${heroBook.id}">Details</button>
                         ${heroBook.can_edit ? `<button class="btn btn-ghost hero-share-btn" data-share-book="${heroBook.id}">Teilen</button>` : ''}
                     </div>
@@ -306,6 +320,7 @@ function paintLibraryBody(container) {
         ['unread', 'Ungelesen'],
         ['finished', 'Beendet'],
         ['favorites', '★ Favoriten'],
+        ['audiobooks', '🎧 Hörbücher'],
         ['private', 'Privat'],
         ['shared', 'Geteilt'],
     ];
@@ -619,8 +634,13 @@ function paintLibraryBody(container) {
         openBookWithTransition(el.dataset.openSparkBook, el.dataset.openSparkQ || '');
     }));
 
-    main.querySelectorAll('[data-open-book]').forEach(el => el.addEventListener('click', () => {
+    main.querySelectorAll('[data-open-book]').forEach(el => el.addEventListener('click', (e) => {
+        e.stopPropagation();
         openBookWithTransition(el.dataset.openBook);
+    }));
+    main.querySelectorAll('[data-open-audio]').forEach(el => el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openBookWithTransition(el.dataset.openAudio, '?mode=listen');
     }));
     main.querySelectorAll('[data-book-dossier]').forEach(el => el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -658,6 +678,7 @@ function renderBookCard(b) {
                     <div class="book-card-badges">
                         ${b.state.is_favorite ? '<span class="mini-badge" title="Favorit">★</span>' : ''}
                         ${isFinished ? '<span class="mini-badge mini-badge-done" title="Beendet">✓</span>' : ''}
+                        ${b.has_audiobook ? `<span class="mini-badge mini-badge-audio" title="Hörbuch verfügbar${b.audio_total_duration_sec ? ' (' + formatDurationHuman(b.audio_total_duration_sec) + ')' : ''}">🎧</span>` : ''}
                         ${isAmazon ? '<span class="mini-badge mini-badge-amazon" title="Amazon Kindle-Buch">Amazon</span>' : ''}
                         ${isAi ? '<span class="mini-badge mini-badge-ai" title="KI-generierter Inhalt">KI</span>' : ''}
                     </div>
@@ -670,8 +691,14 @@ function renderBookCard(b) {
             </div>
             <h3 class="book-card-title" data-book-dossier="${b.id}" title="${esc(b.title)}">${esc(b.title)}</h3>
             <p class="book-card-author">${esc(b.author || 'Unbekannter Autor')}</p>
+            ${b.has_audiobook ? `
+                <div class="book-card-mode-bar">
+                    <button class="book-card-mode-btn" data-open-book="${b.id}" type="button" title="Normal lesen">📖 Lesen</button>
+                    <button class="book-card-mode-btn is-audio" data-open-audio="${b.id}" type="button" title="Als Hörbuch hören">🎧 Hören</button>
+                </div>
+            ` : ''}
             <div class="book-card-meta">
-                <span>${fmtLabel}${pct > 0 ? ` · ${pct}%` : (timeShort ? ` · ${timeShort}` : '')}</span>
+                <span>${fmtLabel}${b.has_audiobook && b.audio_total_duration_sec ? ` · 🎧 ${formatDurationHuman(b.audio_total_duration_sec)}` : (pct > 0 ? ` · ${pct}%` : (timeShort ? ` · ${timeShort}` : ''))}</span>
                 <button class="book-card-menu-btn" data-edit-book="${b.id}" title="Buchdetails, Cover & Teilen">•••</button>
             </div>
         </article>
@@ -1060,7 +1087,8 @@ function openAddBookModal(container) {
    ========================================================================== */
 function openBookDetailsModal(book, container, initialTab = 'overview') {
     const canEdit = book.can_edit;
-    const startTab = (canEdit && ['overview', 'meta', 'cover', 'share', 'reupload', 'attach'].includes(initialTab)) ? initialTab : 'overview';
+    const canHaveAudiobook = !['pdf', 'kindle'].includes(book.format);
+    const startTab = (canEdit && ['overview', 'meta', 'cover', 'share', 'audiobook', 'reupload', 'attach'].includes(initialTab)) ? initialTab : 'overview';
     openModal(`
         <div class="modal-header">
             <h2 class="modal-title">${esc(book.title)}</h2>
@@ -1072,6 +1100,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                 <button class="modal-tab" data-tab="meta">Metadaten</button>
                 <button class="modal-tab" data-tab="cover">Cover & API-Suche</button>
                 <button class="modal-tab" data-tab="share">Teilen</button>
+                ${canHaveAudiobook ? `<button class="modal-tab" data-tab="audiobook">🎧 Hörbuch${book.has_audiobook ? ` (${book.audio_track_count})` : ''}</button>` : ''}
                 ${(book.format === 'md' || book.format === 'mdzip') ? '<button class="modal-tab" data-tab="reupload">Aktualisieren</button>' : ''}
                 ${book.format === 'kindle' ? '<button class="modal-tab" data-tab="attach">E-Book hochladen</button>' : ''}
             ` : ''}
@@ -1093,6 +1122,7 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                 const facts = [
                     ['Format', isKindle ? 'Kindle-Katalog (extern)' : `${fmtLabel} (${formatFileSize(book.file_size)})`],
                     !isKindle ? ['Umfang', book.format === 'pdf' ? `PDF · Seite ${book.state.pdf_page}` : `${book.chapter_count || 0} Kapitel · ${wordsStr} Wörter`] : (book.external_asin ? ['ASIN', book.external_asin] : null),
+                    book.has_audiobook ? ['Hörbuch', `${book.audio_track_count} Kapitel · ${formatDurationHuman(book.audio_total_duration_sec)} (${formatFileSize(book.audio_total_size)})`] : null,
                     ['Sprache', formatLanguage(book.language)],
                     book.publisher ? ['Verlag', book.publisher] : null,
                     book.published_year ? ['Erschienen', book.published_year] : null,
@@ -1121,9 +1151,14 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                                         Amazon ASIN / Link ergänzen
                                     </button>
                                 `) + (canEdit ? `<button class="btn btn-sm" id="btn-jump-attach" type="button" style="width:100%">+ E-Book für Bookly hochladen</button>` : '') : `
-                                    <button class="btn btn-primary" id="btn-open-now" style="width:100%">
-                                        ${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
+                                    <button class="btn ${book.has_audiobook && book.state.last_mode === 'listen' ? '' : 'btn-primary'}" id="btn-open-now" style="width:100%">
+                                        ${book.has_audiobook ? '📖 ' : ''}${isStarted ? 'Weiterlesen' : 'Jetzt aufschlagen'}
                                     </button>
+                                    ${book.has_audiobook ? `
+                                        <button class="btn ${book.state.last_mode === 'listen' ? 'btn-primary' : ''}" id="btn-open-audio-now" style="width:100%">
+                                            🎧 ${isStarted ? 'Weiterhören' : 'Als Hörbuch hören'}
+                                        </button>
+                                    ` : ''}
                                     ${hasFurthestAhead ? `
                                         <button class="btn btn-sm" id="btn-open-max" style="width:100%">
                                             » Weitester Stand (${maxPct} %)
@@ -1202,7 +1237,8 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
 
                             <div class="dossier-actions">
                                 <button class="btn btn-sm" id="btn-book-feedback" type="button">${book.has_feedback ? `★ Feedback (${book.user_rating}/5)` : '★ Roman-Feedback'}</button>
-                                ${book.format !== 'pdf' && book.format !== 'kindle' ? `<button class="btn btn-sm" id="btn-toggle-offline" type="button">${offlineBookIds.has(book.id) ? 'Offline ✓ (entfernen)' : 'Für Reise offline sichern'}</button>` : ''}
+                                ${book.format !== 'pdf' && book.format !== 'kindle' ? `<button class="btn btn-sm" id="btn-toggle-offline" type="button">${offlineBookIds.has(book.id) ? 'Text offline ✓ (entfernen)' : 'Text offline sichern'}</button>` : ''}
+                                ${book.has_audiobook ? `<button class="btn btn-sm" id="btn-toggle-audio-offline" type="button">${offlineAudiobookIds.has(book.id) ? '🎧 Hörbuch offline ✓ (entfernen)' : `🎧 Hörbuch offline sichern (${formatFileSize(book.audio_total_size)})`}</button>` : ''}
                                 ${canEdit ? `<button class="btn btn-sm" id="btn-jump-share" type="button">Teilen</button>` : ''}
                                 ${book.format !== 'kindle' ? `<a class="btn btn-sm" href="${apiUrl(`/api/books/${book.id}/file?download=1`)}" target="_blank">Original laden</a>` : ''}
                                 ${book.format !== 'kindle' ? `<button class="btn btn-sm" id="btn-send-kindle" type="button">An Kindle senden</button>` : ''}
@@ -1328,6 +1364,8 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             </form>
         </div>
 
+        <div id="tab-audiobook" style="display:none"></div>
+
         <div id="tab-reupload" style="display:none">
             <p style="font-size:14px;color:var(--ink-muted);margin-top:0">
                 Lade eine überarbeitete <code>.md</code>- oder <code>.zip</code>-Version hoch. Metadaten, Cover, Freigaben und bestehende Markierungen bleiben erhalten und werden automatisch neu verankert.
@@ -1351,12 +1389,22 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             modal.querySelector('#m-close').onclick = closeModal;
 
             // Tabs umschalten
+            let audiobookTabMounted = false;
             const switchTab = (tabName) => {
                 modal.querySelectorAll('.modal-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
-                ['overview', 'meta', 'cover', 'share', 'reupload', 'attach'].forEach(name => {
+                ['overview', 'meta', 'cover', 'share', 'audiobook', 'reupload', 'attach'].forEach(name => {
                     const el = modal.querySelector(`#tab-${name}`);
                     if (el) el.style.display = tabName === name ? 'block' : 'none';
                 });
+                if (tabName === 'audiobook' && !audiobookTabMounted) {
+                    audiobookTabMounted = true;
+                    const host = modal.querySelector('#tab-audiobook');
+                    if (host) {
+                        mountAudiobookManagerTab(host, book, {
+                            onChanged: () => renderLibrary(container),
+                        });
+                    }
+                }
             };
             modal.querySelectorAll('.modal-tab').forEach(tab => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
             if (startTab !== 'overview') {
@@ -1394,6 +1442,10 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
             modal.querySelector('#btn-open-now')?.addEventListener('click', () => {
                 closeModal();
                 openBookWithTransition(book.id);
+            });
+            modal.querySelector('#btn-open-audio-now')?.addEventListener('click', () => {
+                closeModal();
+                openBookWithTransition(book.id, '?mode=listen');
             });
             modal.querySelector('#btn-kindle-add-link')?.addEventListener('click', () => switchTab('meta'));
             modal.querySelector('#btn-open-max')?.addEventListener('click', () => {
@@ -1445,6 +1497,32 @@ function openBookDetailsModal(book, container, initialTab = 'overview') {
                     } catch {
                         btn.textContent = 'Für Reise offline sichern';
                         toast('Offline-Sicherung fehlgeschlagen.');
+                    } finally {
+                        btn.disabled = false;
+                    }
+                }
+            });
+
+            modal.querySelector('#btn-toggle-audio-offline')?.addEventListener('click', async (e) => {
+                const btn = e.currentTarget;
+                if (offlineAudiobookIds.has(book.id)) {
+                    await removeAudiobookFromOffline(book.id);
+                    offlineAudiobookIds.delete(book.id);
+                    btn.textContent = `🎧 Hörbuch offline sichern (${formatFileSize(book.audio_total_size)})`;
+                    toast('Offline-Hörbuch entfernt.');
+                } else {
+                    btn.disabled = true;
+                    btn.textContent = 'Lade Hörbuch…';
+                    try {
+                        const res = await cacheAudiobookForOffline(book.id, (cur, tot) => {
+                            btn.textContent = `🎧 Sichere Kap. ${cur}/${tot}…`;
+                        });
+                        offlineAudiobookIds.add(book.id);
+                        btn.textContent = '🎧 Hörbuch offline ✓ (entfernen)';
+                        toast(`Hörbuch (${res.count} Kapitel) offline bereit.`);
+                    } catch (err) {
+                        btn.textContent = `🎧 Hörbuch offline sichern (${formatFileSize(book.audio_total_size)})`;
+                        toast(err.message || 'Offline-Sicherung fehlgeschlagen.');
                     } finally {
                         btn.disabled = false;
                     }

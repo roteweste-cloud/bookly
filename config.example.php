@@ -33,6 +33,9 @@ return [
     // Maximale Upload-Größe in Bytes (Standard: 64 MB)
     'max_upload_bytes' => 64 * 1024 * 1024,
 
+    // Maximale Upload-Größe pro Hörbuch-Kapiteldatei in Bytes (Standard: 128 MB)
+    'max_audio_upload_bytes' => 128 * 1024 * 1024,
+
     // Optionaler E-Mail-Override für „An Kindle senden“ (null = im Admin-Panel konfigurieren;
     // gesetzte Werte haben Vorrang vor den Admin-Einstellungen)
     'mail' => [

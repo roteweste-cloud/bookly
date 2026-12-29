@@ -288,11 +288,11 @@ export async function renderReadingJournal(container) {
                     ${data.recent_sessions.map(s => `
                         <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:var(--bg-subtle);font-size:13px">
                             <div>
-                                <strong>${esc(s.book_title)}</strong>
+                                ${s.mode === 'listen' ? '<span title="Hörbuch-Sitzung" style="margin-right:4px">🎧</span>' : ''}<strong>${esc(s.book_title)}</strong>
                                 <span style="color:var(--ink-muted)"> · ${esc(s.date_key)}</span>
                             </div>
                             <div style="color:var(--ink-muted)">
-                                ${Math.max(1, Math.round(s.duration_sec / 60))} Min.${s.wpm ? ` · ${s.wpm} WPM` : ''}
+                                ${Math.max(1, Math.round(s.duration_sec / 60))} Min.${s.mode === 'listen' ? ' · Hörbuch' : (s.wpm ? ` · ${s.wpm} WPM` : '')}
                             </div>
                         </div>
                     `).join('')}

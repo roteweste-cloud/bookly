@@ -510,9 +510,14 @@ export async function route() {
         return;
     }
 
-    const shareMatch = hash.match(/^#\/share\/([a-f0-9]{16,64})$/i);
+    const shareMatch = hash.match(/^#\/share\/([a-f0-9]{16,64})(?:\?(.*))?$/i);
     if (shareMatch) {
-        await renderReader(appEl, null, { shareToken: shareMatch[1] });
+        const sq = new URLSearchParams(shareMatch[2] || '');
+        const mode = sq.get('mode');
+        await renderReader(appEl, null, {
+            shareToken: shareMatch[1],
+            initialMode: (mode === 'listen' || mode === 'readalong') ? mode : 'read',
+        });
         return;
     }
 
@@ -532,10 +537,12 @@ export async function route() {
         const qParams = new URLSearchParams(readMatch[2] || '');
         const chRaw = qParams.get('ch');
         const offRaw = qParams.get('off');
+        const mode = qParams.get('mode');
         await renderReader(appEl, parseInt(readMatch[1], 10), {
             startAtMax: qParams.get('pos') === 'max',
             startChapter: chRaw !== null ? parseInt(chRaw, 10) : null,
             startOffset: offRaw !== null ? parseInt(offRaw, 10) : null,
+            initialMode: (mode === 'listen' || mode === 'readalong') ? mode : 'read',
         });
         return;
     }

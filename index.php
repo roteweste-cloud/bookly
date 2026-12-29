@@ -8,6 +8,7 @@ use Bookly\Bootstrap;
 use Bookly\Database;
 use Bookly\Http;
 use Bookly\Controllers\AdminController;
+use Bookly\Controllers\AudiobookController;
 use Bookly\Controllers\AuthController;
 use Bookly\Controllers\BookController;
 use Bookly\Controllers\FeedbackController;
@@ -210,6 +211,39 @@ if (str_starts_with($path, '/api/')) {
             BookController::serveOriginalFile((int)$m[1]);
         }
 
+        // --- Hörbuch (Kapitel-Audio, SRT-Sync & Streaming) ---
+        if (preg_match('#^/api/books/(\d+)/audiobook$#', $path, $m)) {
+            $bookId = (int)$m[1];
+            if ($method === 'GET') {
+                AudiobookController::show($bookId);
+            }
+            if ($method === 'DELETE') {
+                AudiobookController::deleteAll($bookId);
+            }
+        }
+        if (preg_match('#^/api/books/(\d+)/audiobook/tracks$#', $path, $m) && $method === 'POST') {
+            AudiobookController::uploadTrack((int)$m[1]);
+        }
+        if (preg_match('#^/api/books/(\d+)/audiobook/tracks/(\d+)/srt$#', $path, $m) && $method === 'POST') {
+            AudiobookController::uploadSrt((int)$m[1], (int)$m[2]);
+        }
+        if (preg_match('#^/api/books/(\d+)/audiobook/tracks/(\d+)$#', $path, $m)) {
+            $bookId = (int)$m[1];
+            $trackId = (int)$m[2];
+            if ($method === 'PATCH' || $method === 'PUT') {
+                AudiobookController::updateTrack($bookId, $trackId);
+            }
+            if ($method === 'DELETE') {
+                AudiobookController::deleteTrack($bookId, $trackId);
+            }
+        }
+        if (preg_match('#^/api/books/(\d+)/audio/(\d+)$#', $path, $m) && $method === 'GET') {
+            AudiobookController::streamAudio((int)$m[1], (int)$m[2]);
+        }
+        if (preg_match('#^/api/books/(\d+)/audio/(\d+)/sync$#', $path, $m) && $method === 'GET') {
+            AudiobookController::syncData((int)$m[1], (int)$m[2]);
+        }
+
         // --- Reader, Kapitel, Assets, Markierungen, Suche & Export ---
         if (preg_match('#^/api/books/(\d+)/manifest$#', $path, $m) && $method === 'GET') {
             ReaderController::manifest((int)$m[1]);
@@ -315,6 +349,15 @@ if (str_starts_with($path, '/api/')) {
         if (preg_match('#^/api/share/([a-f0-9]{16,64})/search$#i', $path, $m) && $method === 'GET') {
             ReaderController::sharedSearch($m[1]);
         }
+        if (preg_match('#^/api/share/([a-f0-9]{16,64})/audiobook$#i', $path, $m) && $method === 'GET') {
+            AudiobookController::sharedShow($m[1]);
+        }
+        if (preg_match('#^/api/share/([a-f0-9]{16,64})/audio/(\d+)$#i', $path, $m) && $method === 'GET') {
+            AudiobookController::sharedStreamAudio($m[1], (int)$m[2]);
+        }
+        if (preg_match('#^/api/share/([a-f0-9]{16,64})/audio/(\d+)/sync$#i', $path, $m) && $method === 'GET') {
+            AudiobookController::sharedSyncData($m[1], (int)$m[2]);
+        }
 
         // --- Metadaten & Cover-Fetcher ---
         if ($path === '/api/metadata/search' && $method === 'GET') {
@@ -376,12 +419,14 @@ header('Cache-Control: no-store');
         $vAppCss = @filemtime(__DIR__ . '/assets/css/app.css') ?: 1;
         $vReaderCss = @filemtime(__DIR__ . '/assets/css/reader.css') ?: 1;
         $vImmersionCss = @filemtime(__DIR__ . '/assets/css/immersion.css') ?: 1;
+        $vAudiobookCss = @filemtime(__DIR__ . '/assets/css/audiobook.css') ?: 1;
         $vAppJs = @filemtime(__DIR__ . '/assets/js/app.js') ?: 1;
     ?>
     <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/tokens.css?v=<?= $vTokens ?>">
     <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/app.css?v=<?= $vAppCss ?>">
     <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/reader.css?v=<?= $vReaderCss ?>">
     <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/immersion.css?v=<?= $vImmersionCss ?>">
+    <link rel="stylesheet" href="<?= htmlspecialchars($base, ENT_QUOTES, 'UTF-8') ?>/assets/css/audiobook.css?v=<?= $vAudiobookCss ?>">
     <script>
         window.__BOOKLY__ = {
             basePath: <?= json_encode($base, JSON_UNESCAPED_SLASHES) ?>,

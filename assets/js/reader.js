@@ -6,6 +6,9 @@ import { getEffectiveUiTheme, getUiMode, setUiMode, UI_BAR_COLORS, UI_MODE_META,
 import { AMBIENT_GROUPS, AMBIENT_PRESETS, getAmbientPreset, getAmbientState, onAmbientStateChange, playPageTurnSound, setAmbientVolume, setScreenKeepAwake, startAmbient, stopAmbient, triggerHaptic } from './ambient.js';
 import { cacheBookForOffline, enqueueOfflineSync, fetchChapterCached, fetchManifestCached, prefetchAdjacentChapters } from './offline.js';
 import { createSessionTracker, maybeShowContextBridge, openAusklangOverlay, openLookupPopover, wireFootnotesAndLightbox } from './reader-extras.js';
+import { createAudiobookController } from './audiobook.js';
+import { fetchAudiobookInfoCached } from './audiobook-offline.js';
+import { formatDurationHuman } from './audiobook-sync.js';
 import { openFeedbackModal } from './feedback.js';
 import { mountPageOverview } from './page-overview.js';
 
@@ -68,7 +71,7 @@ export function destroyReader() {
     }
 }
 
-export async function renderReader(container, bookId, { shareToken = null, startAtMax = false, startChapter = null, startOffset = null } = {}) {
+export async function renderReader(container, bookId, { shareToken = null, startAtMax = false, startChapter = null, startOffset = null, initialMode = 'read' } = {}) {
     destroyReader();
 
     const isShared = Boolean(shareToken);
@@ -76,15 +79,19 @@ export async function renderReader(container, bookId, { shareToken = null, start
 
     container.innerHTML = `<div class="boot-screen"><img class="boot-mark" src="${apiUrl('/assets/icons/bookly-icon.svg')}" alt=""><p>Buch wird aufgeschlagen…</p></div>`;
 
-    let manifestRes, hlRes = { highlights: [] }, bmRes = { bookmarks: [] };
+    let manifestRes, hlRes = { highlights: [] }, bmRes = { bookmarks: [] }, abRes = { has_audiobook: false, tracks: [] };
     try {
         if (isShared) {
-            manifestRes = await fetchManifestCached(apiPrefix, null);
+            [manifestRes, abRes] = await Promise.all([
+                fetchManifestCached(apiPrefix, null),
+                fetchAudiobookInfoCached(apiPrefix, null).catch(() => ({ has_audiobook: false, tracks: [] })),
+            ]);
         } else {
-            [manifestRes, hlRes, bmRes] = await Promise.all([
+            [manifestRes, hlRes, bmRes, abRes] = await Promise.all([
                 fetchManifestCached(apiPrefix, bookId),
                 api(`${apiPrefix}/highlights`).catch(() => ({ highlights: [] })),
                 api(`${apiPrefix}/bookmarks`).catch(() => ({ bookmarks: [] })),
+                fetchAudiobookInfoCached(apiPrefix, bookId).catch(() => ({ has_audiobook: false, tracks: [] })),
             ]);
         }
     } catch (err) {
@@ -110,6 +117,8 @@ export async function renderReader(container, bookId, { shareToken = null, start
 
     const book = manifestRes.book;
     const manifest = manifestRes.manifest || { chapters: [], total_chars: 0 };
+    const audioTracks = Array.isArray(abRes?.tracks) ? abRes.tracks : [];
+    const hasAudiobook = audioTracks.length > 0;
     let highlights = hlRes.highlights || [];
     let bookmarks = bmRes.bookmarks || [];
 
@@ -296,6 +305,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
                     <span class="reader-chapter-name" id="r-chapter-label"></span>
                 </div>
                 <div class="reader-chrome-actions">
+                    ${hasAudiobook ? `<button class="reader-icon-btn" id="r-audio-btn" title="Ab hier vorlesen / Hörbuch">🎧</button>` : ''}
                     <button class="reader-icon-btn" id="r-ambient-btn" title="Klangwelten & Einschlaftimer">☁</button>
                     <button class="reader-icon-btn" id="r-search-btn" title="Im Buch suchen">⌕</button>
                     <button class="reader-icon-btn" id="r-settings-btn" title="Typografie & Ansicht">Aa</button>
@@ -321,10 +331,13 @@ export async function renderReader(container, bookId, { shareToken = null, start
                         </div>
                     </div>
                 </div>
+                <div class="reader-audio-hl-overlay" id="r-audio-hl-overlay" aria-hidden="true"></div>
                 <div class="reader-sel-overlay" id="r-sel-overlay"></div>
                 <div class="reader-flip-layer" id="r-flip-layer" aria-hidden="true"></div>
                 <div class="reader-tap-zone reader-tap-next" id="r-next" title="Nächste Seite">›</div>
             </div>
+
+            <div id="r-audio-bar-slot"></div>
 
             <div class="chapter-comb-zen" id="r-comb-zen" aria-hidden="true">
                 <div class="chapter-comb-fill" id="r-comb-zen-fill" style="width:0%"></div>
@@ -351,6 +364,8 @@ export async function renderReader(container, bookId, { shareToken = null, start
             <div id="r-hl-tip-slot"></div>
             <div id="r-extras-slot"></div>
             <div id="r-thumb-slot"></div>
+            <div id="r-audio-return-slot"></div>
+            <div id="r-audio-full-slot"></div>
             <div id="r-scrubber-preview-slot"></div>
         </div>
     `;
@@ -361,6 +376,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
     const contentEl = document.getElementById('r-content');
     const scrollNavEl = document.getElementById('r-scroll-nav');
     const flipLayer = document.getElementById('r-flip-layer');
+    let audiobook = null;
 
     function syncAndroidReaderTheme(effectiveTheme) {
         const [color, isDark] = themeBarMeta(effectiveTheme);
@@ -475,6 +491,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
             columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
         }
         updateFooterInfo();
+        audiobook?.onLayoutChanged();
     }
 
     function jumpToCharOffsetInCurrentChapter(charOffset) {
@@ -619,31 +636,37 @@ export async function renderReader(container, bookId, { shareToken = null, start
         saveTimer = setTimeout(() => saveProgressNow({ keepalive: false }), 700);
     }
 
-    async function saveProgressNow({ keepalive = false, resetMax = false } = {}) {
-        if (!chapterReady) return;
+    async function saveProgressNow({ keepalive = false, resetMax = false, override = null } = {}) {
+        if (!chapterReady && !override) return;
         clearTimeout(saveTimer);
         saveTimer = null;
 
-        const charOffset = estimateCurrentCharOffset();
-        const progress = computeBookProgress();
+        const effCh = override?.chapter_index ?? currentChapter;
+        const charOffset = override?.char_offset ?? estimateCurrentCharOffset();
+        const progress = override?.progress ?? computeBookProgress();
+        const audioState = audiobook ? audiobook.getCurrentAudioState() : null;
+        const audioTimeSec = override?.audio_time_sec ?? (audioState?.audio_time_sec ?? book.state.audio_time_sec ?? 0);
+        const lastMode = override?.last_mode ?? (audioState?.last_mode ?? 'read');
         if (resetMax) {
-            maxState.chapter_index = currentChapter;
+            maxState.chapter_index = effCh;
             maxState.char_offset = charOffset;
             maxState.progress = progress;
         } else if (
-            currentChapter > maxState.chapter_index
-            || (currentChapter === maxState.chapter_index && charOffset > maxState.char_offset)
+            effCh > maxState.chapter_index
+            || (effCh === maxState.chapter_index && charOffset > maxState.char_offset)
             || progress > maxState.progress + 0.0005
         ) {
-            maxState.chapter_index = currentChapter;
+            maxState.chapter_index = effCh;
             maxState.char_offset = charOffset;
             maxState.progress = Math.max(maxState.progress, progress);
         }
 
         const payload = {
-            chapter_index: currentChapter,
+            chapter_index: effCh,
             char_offset: charOffset,
             progress,
+            audio_time_sec: audioTimeSec,
+            last_mode: lastMode,
             ...(resetMax ? { reset_max: true } : {}),
         };
 
@@ -829,6 +852,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         try {
             currentChapter = idx;
             contentEl.innerHTML = res.html;
+            audiobook?.onChapterChangedExternally(idx);
 
             // Unsichtbares Prefetching für nächstes & vorheriges Kapitel (#14)
             prefetchAdjacentChapters(apiPrefix, isShared ? null : bookId, idx, chapters.length);
@@ -1134,6 +1158,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
                 noteIfAtBookEnd();
                 updateFooterInfo();
                 scheduleProgressSave();
+                audiobook?.onUserManualPageTurn();
             });
         } else if (currentChapter + 1 < chapters.length) {
             lastPageTurnMs = now;
@@ -1174,6 +1199,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
                 columnsEl.style.transform = `translateX(${-currentPage * pageStepPx}px)`;
                 updateFooterInfo();
                 scheduleProgressSave();
+                audiobook?.onUserManualPageTurn();
             });
         } else if (currentChapter > 0) {
             onTurnFeedback(true);
@@ -1261,6 +1287,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
             badge.hidden = true;
             badge.textContent = '';
         }
+        audiobook?.refreshSleepDisplay();
     }
 
     function cancelSleepTimer() {
@@ -1292,6 +1319,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         sleepTickId = setInterval(updateSleepBadge, 15000);
         sleepTimerId = setTimeout(() => {
             stopAmbient(3000);
+            audiobook?.fadeOutAndPause(3000);
             setScreenKeepAwake(false);
             prefs.dimmer_level = Math.min(0.6, Math.max(prefs.dimmer_level || 0, 0.45));
             applyDimmer();
@@ -1763,10 +1791,12 @@ export async function renderReader(container, bookId, { shareToken = null, start
                 const reached = ch.index <= maxState.chapter_index && (maxState.progress > 0.005 || maxState.chapter_index > 0);
                 const isCur = ch.index === currentChapter;
                 const isPrev = desktopSplit && ch.index === overviewChapter;
+                const aTrack = audiobook?.getTrackForChapter(ch.index);
                 return `
                     <div class="toc-row ${isCur ? 'active' : ''} ${isPrev ? 'is-previewing' : ''}" data-toc-row="${ch.index}">
                         <button class="toc-item ${isCur ? 'active' : ''} ${reached ? 'is-reached' : ''}" data-go-ch="${ch.index}" type="button">
                             <span class="toc-item-title">${esc(ch.title)}</span>
+                            ${aTrack ? `<span class="toc-audio-mark" title="Hörbuch-Kapitel">🎧 ${formatDurationHuman(aTrack.duration_sec)}</span>` : ''}
                             ${reached ? '<span class="toc-reached-mark" title="Bereits erreicht">✓</span>' : ''}
                         </button>
                         ${desktopSplit ? `<button class="toc-preview-btn" data-preview-ch="${ch.index}" type="button" title="Seiten dieses Kapitels rechts anzeigen">⊞</button>` : ''}
@@ -1875,9 +1905,14 @@ export async function renderReader(container, bookId, { shareToken = null, start
         });
 
         slot.querySelectorAll('[data-go-ch]').forEach(btn => btn.addEventListener('click', () => {
+            const targetIdx = parseInt(btn.dataset.goCh, 10);
             pushThumbAnchor();
             closeDrawer();
-            loadChapter(parseInt(btn.dataset.goCh, 10), 0);
+            if (audiobook && audiobook.getViewMode() === 'fullscreen') {
+                audiobook.startFromPosition(targetIdx, 0, { targetView: 'fullscreen', autoPlay: true });
+            } else {
+                loadChapter(targetIdx, 0);
+            }
         }));
         slot.querySelectorAll('[data-preview-ch]').forEach(btn => btn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -2261,6 +2296,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
                         <button class="btn btn-ghost btn-sm" id="hl-close-btn" type="button" style="${existingHl ? '' : 'margin-left:auto;'}padding:5px 8px" title="Schließen">✕</button>
                     </div>
                     <div class="hl-kindle-actions">
+                        ${audiobook ? `<button class="hl-kindle-btn" id="hl-listen-btn" type="button">🎧 Vorlesen</button>` : ''}
                         <button class="hl-kindle-btn" id="hl-open-note-btn" type="button">✎ ${existingHl?.note ? 'Notiz' : '+ Notiz'}</button>
                         <button class="hl-kindle-btn" id="hl-lookup-btn" type="button">⌕ Suche</button>
                         <button class="hl-kindle-btn" id="hl-copy-btn" type="button">⎘ Kopieren</button>
@@ -2280,6 +2316,12 @@ export async function renderReader(container, bookId, { shareToken = null, start
             slot.querySelector('#hl-open-note-btn').onclick = () => {
                 openHighlightPopover(activeHlPopover?.anchor || anchor, rect, existingHl, { openNoteDirectly: true });
             };
+            slot.querySelector('#hl-listen-btn')?.addEventListener('click', () => {
+                const startOff = existingHl ? (existingHl.start_offset || 0) : (activeHlPopover?.anchor?.start_offset ?? anchor?.start_offset ?? 0);
+                window.getSelection()?.removeAllRanges();
+                closeHighlightPopover();
+                audiobook?.startFromPosition(currentChapter, startOff, { targetView: 'readalong', autoPlay: true });
+            });
             slot.querySelector('#hl-lookup-btn')?.addEventListener('click', () => {
                 closeHighlightPopover();
                 openLookupPopover({
@@ -2329,7 +2371,8 @@ export async function renderReader(container, bookId, { shareToken = null, start
                     ${['sand', 'sage', 'rose', 'mist'].map(c => `
                         <button class="hl-dot ${pickedColor === c ? 'active' : ''}" data-color="${c}" data-pick-color="${c}" type="button" title="${c}"></button>
                     `).join('')}
-                    <button class="btn btn-ghost btn-sm" id="hl-lookup-btn" type="button" style="margin-left:auto;padding:4px 8px" title="Im Buch & Wörterbuch nachschlagen">⌕</button>
+                    ${audiobook ? `<button class="btn btn-ghost btn-sm" id="hl-listen-btn" type="button" style="margin-left:auto;padding:4px 8px" title="Ab diesem Satz vorlesen">🎧 Ab hier</button>` : ''}
+                    <button class="btn btn-ghost btn-sm" id="hl-lookup-btn" type="button" style="${audiobook ? '' : 'margin-left:auto;'}padding:4px 8px" title="Im Buch & Wörterbuch nachschlagen">⌕</button>
                     <button class="btn btn-ghost btn-sm" id="hl-copy-btn" type="button" style="padding:4px 8px">Kopieren</button>
                     ${existingHl ? `<button class="btn btn-danger btn-sm" id="hl-del-btn" type="button" style="padding:4px 8px" title="Markierung löschen">🗑</button>` : ''}
                     ${docked && !existingHl ? `<button class="btn btn-ghost btn-sm" id="hl-close-btn" type="button" style="padding:4px 8px" title="Schließen">✕</button>` : ''}
@@ -2359,6 +2402,12 @@ export async function renderReader(container, bookId, { shareToken = null, start
             toast('Zitat kopiert.');
             closeHighlightPopover();
         };
+        slot.querySelector('#hl-listen-btn')?.addEventListener('click', () => {
+            const startOff = existingHl ? (existingHl.start_offset || 0) : (activeHlPopover?.anchor?.start_offset ?? anchor?.start_offset ?? 0);
+            window.getSelection()?.removeAllRanges();
+            closeHighlightPopover();
+            audiobook?.startFromPosition(currentChapter, startOff, { targetView: 'readalong', autoPlay: true });
+        });
         slot.querySelector('#hl-lookup-btn')?.addEventListener('click', () => {
             closeHighlightPopover();
             openLookupPopover({
@@ -2479,6 +2528,14 @@ export async function renderReader(container, bookId, { shareToken = null, start
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed) return;
         closeHighlightPopover();
+        // Bei aktivem Mitlese-Player: Klick/Tap auf einen Satz springt das Audio direkt dorthin
+        if (audiobook && audiobook.getViewMode() === 'readalong' && !e.target.closest('a, button')) {
+            const off = charOffsetFromPoint(contentEl, e.clientX, e.clientY, viewport.getBoundingClientRect());
+            if (off !== null) {
+                audiobook.startFromPosition(currentChapter, off, { targetView: 'readalong', autoPlay: true });
+                return;
+            }
+        }
         // Absatz-Fokus per Tap/Klick umschalten (#13)
         if (prefs.focus_mode === 'paragraph') {
             const pTarget = e.target.closest('p, blockquote, li');
@@ -2550,6 +2607,18 @@ export async function renderReader(container, bookId, { shareToken = null, start
         settingsOpen = false; renderSettingsPopover();
         ambientOpen = !ambientOpen; renderAmbientPopover();
     };
+    document.getElementById('r-audio-btn')?.addEventListener('click', () => {
+        if (!audiobook) return;
+        settingsOpen = false; renderSettingsPopover();
+        ambientOpen = false; renderAmbientPopover();
+        if (audiobook.getViewMode() === 'hidden') {
+            audiobook.startFromPosition(currentChapter, estimateCurrentCharOffset(), { targetView: 'readalong', autoPlay: true });
+        } else if (audiobook.getViewMode() === 'readalong') {
+            audiobook.switchToFullscreen();
+        } else {
+            audiobook.switchToText();
+        }
+    });
     document.getElementById('r-drawer-btn').onclick = () => {
         settingsOpen = false; renderSettingsPopover();
         ambientOpen = false; renderAmbientPopover();
@@ -2679,6 +2748,19 @@ export async function renderReader(container, bookId, { shareToken = null, start
             return;
         }
         if (isReaderBlockedByOverlay()) return;
+        if (audiobook && audiobook.getViewMode() === 'fullscreen') {
+            if (e.key === ' ') {
+                e.preventDefault();
+                audiobook.togglePlay();
+            } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                audiobook.skipBy(15);
+            } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                audiobook.skipBy(-15);
+            }
+            return;
+        }
         if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
             e.preventDefault();
             nextPage({ isRepeat: Boolean(e.repeat) });
@@ -2944,6 +3026,10 @@ export async function renderReader(container, bookId, { shareToken = null, start
         if (ambientOpen) { ambientOpen = false; renderAmbientPopover(); return true; }
         if (settingsOpen) { settingsOpen = false; renderSettingsPopover(); return true; }
         if (drawerOpen) { closeDrawer(); return true; }
+        if (audiobook && audiobook.getViewMode() === 'fullscreen') {
+            audiobook.switchToText();
+            return true;
+        }
         return false;
     };
 
@@ -2952,6 +3038,8 @@ export async function renderReader(container, bookId, { shareToken = null, start
             saveProgressNow({ keepalive: true });
             sessionTracker.flush();
         }
+        audiobook?.destroy();
+        audiobook = null;
         isDestroyed = true;
         destroyOverview();
         cancelSleepTimer();
@@ -2987,7 +3075,86 @@ export async function renderReader(container, bookId, { shareToken = null, start
         } catch { /* silent */ }
     };
 
+    if (hasAudiobook) {
+        audiobook = createAudiobookController({
+            book,
+            bookId,
+            isShared,
+            apiPrefix,
+            chapters,
+            tracks: audioTracks,
+            prefs,
+            shell,
+            stageEl,
+            viewport,
+            contentEl,
+            getCurrentChapter: () => currentChapter,
+            getCurrentPage: () => currentPage,
+            getReadingMode: () => prefs.reading_mode,
+            loadChapter,
+            jumpToCharOffset: (off) => {
+                layoutPagination(off);
+                updateFooterInfo();
+            },
+            onProgressSync: (override, force) => {
+                saveProgressNow({ keepalive: false, override });
+                if (force) updateFooterInfo();
+            },
+            onSavePrefs: savePrefs,
+            onOpenDrawer: () => {
+                settingsOpen = false; renderSettingsPopover();
+                ambientOpen = false; renderAmbientPopover();
+                drawerOpen = true;
+                drawerTab = 'toc';
+                overviewChapter = currentChapter;
+                renderDrawer();
+            },
+            onOpenAmbient: () => {
+                settingsOpen = false; renderSettingsPopover();
+                ambientOpen = !ambientOpen; renderAmbientPopover();
+            },
+            onBackToLibrary: async () => {
+                await saveProgressNow({ keepalive: false });
+                await sessionTracker.flush();
+                navigate('#/');
+            },
+            onReachedBookEnd: () => {
+                openAusklangOverlay({
+                    slot: document.getElementById('r-extras-slot'),
+                    book,
+                    highlights,
+                    sessionSec: sessionTracker.getElapsedSec(),
+                    onClose: () => { reachedBookEndAtMs = Date.now(); },
+                });
+            },
+            isSleepAtChapterEnd: () => sleepAtChapterEnd,
+            onConsumeSleepAtChapterEnd: () => {
+                sleepAtChapterEnd = false;
+                stopAmbient(1200);
+                setScreenKeepAwake(false);
+                updateSleepBadge();
+            },
+            getSleepLabel: () => {
+                if (sleepAtChapterEnd) return 'Kapitelende';
+                if (sleepEndMs > Date.now()) return `${Math.max(1, Math.ceil((sleepEndMs - Date.now()) / 60000))}m`;
+                return '';
+            },
+            onToggleVolumeKeyPaging: (enabled) => {
+                try { window.BooklyAndroid?.setVolumeKeyPaging?.(enabled && prefs.volume_keys_turn !== false); } catch { /* silent */ }
+            },
+        });
+    }
+
     await loadChapter(currentChapter, pendingTargetOffset);
+
+    if (audiobook && (initialMode === 'listen' || initialMode === 'readalong')) {
+        const useSavedAudio = startChapter === null && startOffset === null && !startAtMax && (book.state.audio_time_sec || 0) > 0;
+        await audiobook.startFromPosition(currentChapter, pendingTargetOffset, {
+            targetView: initialMode === 'listen' ? 'fullscreen' : 'readalong',
+            autoPlay: true,
+            savedAudioTimeSec: useSavedAudio ? book.state.audio_time_sec : null,
+        });
+    }
 }
 
 function renderPdfReader(container, book, prefs, { isShared = false, apiPrefix = `/api/books/${book.id}`, shareProgressKey = null, prevTitle = state.siteName } = {}) {

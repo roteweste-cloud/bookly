@@ -487,6 +487,96 @@ final class Database
             self::setSetting('schema_version_applied', '8');
             self::setSetting('schema_version', '8');
         }
+
+        // Migration v9: Hörbuchfunktion (audiobook_tracks, books-Summary, user_book_state Audio-Stand, reading_sessions.mode)
+        if (!self::hasColumn($pdo, 'books', 'has_audiobook')) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec('ALTER TABLE books ADD COLUMN has_audiobook TINYINT(1) NOT NULL DEFAULT 0 AFTER content_hash');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_track_count INT NOT NULL DEFAULT 0 AFTER has_audiobook');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_total_duration_sec DOUBLE NOT NULL DEFAULT 0.0 AFTER audio_track_count');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_total_size BIGINT NOT NULL DEFAULT 0 AFTER audio_total_duration_sec');
+            } else {
+                $pdo->exec('ALTER TABLE books ADD COLUMN has_audiobook INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_track_count INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_total_duration_sec REAL NOT NULL DEFAULT 0.0');
+                $pdo->exec('ALTER TABLE books ADD COLUMN audio_total_size INTEGER NOT NULL DEFAULT 0');
+            }
+        }
+
+        if (!self::hasColumn($pdo, 'user_book_state', 'audio_time_sec')) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN audio_time_sec DOUBLE NOT NULL DEFAULT 0.0 AFTER max_progress');
+                $pdo->exec("ALTER TABLE user_book_state ADD COLUMN last_mode VARCHAR(16) NOT NULL DEFAULT 'read' AFTER audio_time_sec");
+            } else {
+                $pdo->exec('ALTER TABLE user_book_state ADD COLUMN audio_time_sec REAL NOT NULL DEFAULT 0.0');
+                $pdo->exec("ALTER TABLE user_book_state ADD COLUMN last_mode TEXT NOT NULL DEFAULT 'read'");
+            }
+        }
+
+        if (!self::hasColumn($pdo, 'reading_sessions', 'mode')) {
+            if (self::$driver === 'mysql') {
+                $pdo->exec("ALTER TABLE reading_sessions ADD COLUMN mode VARCHAR(16) NOT NULL DEFAULT 'read' AFTER wpm");
+            } else {
+                $pdo->exec("ALTER TABLE reading_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'read'");
+            }
+        }
+
+        if (self::$driver === 'mysql') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS audiobook_tracks (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    book_id INT NOT NULL,
+                    chapter_index INT NOT NULL,
+                    sort_order INT NOT NULL DEFAULT 0,
+                    storage_driver VARCHAR(32) NOT NULL DEFAULT 'local',
+                    audio_path VARCHAR(500) NOT NULL,
+                    audio_mime VARCHAR(80) NOT NULL DEFAULT 'audio/mp4',
+                    audio_filename VARCHAR(255) NOT NULL DEFAULT '',
+                    file_size BIGINT NOT NULL DEFAULT 0,
+                    duration_sec DOUBLE NOT NULL DEFAULT 0.0,
+                    srt_path VARCHAR(500) NOT NULL DEFAULT '',
+                    sync_path VARCHAR(500) NOT NULL DEFAULT '',
+                    sync_mode VARCHAR(20) NOT NULL DEFAULT 'estimated',
+                    cue_count INT NOT NULL DEFAULT 0,
+                    match_ratio DOUBLE NOT NULL DEFAULT 0.0,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_audiobook_book_chapter (book_id, chapter_index),
+                    INDEX idx_audiobook_tracks_book (book_id, sort_order, chapter_index),
+                    CONSTRAINT fk_ab_book FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS audiobook_tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    book_id INTEGER NOT NULL,
+                    chapter_index INTEGER NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    storage_driver TEXT NOT NULL DEFAULT 'local',
+                    audio_path TEXT NOT NULL,
+                    audio_mime TEXT NOT NULL DEFAULT 'audio/mp4',
+                    audio_filename TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    srt_path TEXT NOT NULL DEFAULT '',
+                    sync_path TEXT NOT NULL DEFAULT '',
+                    sync_mode TEXT NOT NULL DEFAULT 'estimated',
+                    cue_count INTEGER NOT NULL DEFAULT 0,
+                    match_ratio REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(book_id, chapter_index),
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+                )
+            ");
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audiobook_tracks_book ON audiobook_tracks(book_id, sort_order, chapter_index)');
+        }
+
+        if ((int)self::getSetting('schema_version_applied', '0') < 9) {
+            self::setSetting('schema_version_applied', '9');
+            self::setSetting('schema_version', '9');
+        }
     }
 
     private static function hasColumn(PDO $pdo, string $table, string $column): bool

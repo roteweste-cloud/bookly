@@ -84,6 +84,10 @@ CREATE TABLE IF NOT EXISTS books (
     file_size INTEGER NOT NULL DEFAULT 0,
     original_filename TEXT NOT NULL DEFAULT '',
     content_hash TEXT NOT NULL DEFAULT '',
+    has_audiobook INTEGER NOT NULL DEFAULT 0,
+    audio_track_count INTEGER NOT NULL DEFAULT 0,
+    audio_total_duration_sec REAL NOT NULL DEFAULT 0.0,
+    audio_total_size INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
@@ -111,6 +115,8 @@ CREATE TABLE IF NOT EXISTS user_book_state (
     max_char_offset INTEGER NOT NULL DEFAULT 0,
     max_pdf_page INTEGER NOT NULL DEFAULT 1,
     max_progress REAL NOT NULL DEFAULT 0.0,
+    audio_time_sec REAL NOT NULL DEFAULT 0.0,
+    last_mode TEXT NOT NULL DEFAULT 'read',
     last_read_at TEXT,
     started_at TEXT,
     finished_at TEXT,
@@ -171,6 +177,7 @@ CREATE TABLE IF NOT EXISTS reading_sessions (
     duration_sec INTEGER NOT NULL DEFAULT 0,
     words_read INTEGER NOT NULL DEFAULT 0,
     wpm INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'read',
     started_at TEXT NOT NULL,
     ended_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -257,3 +264,27 @@ CREATE TABLE IF NOT EXISTS book_group_shares (
 
 CREATE INDEX IF NOT EXISTS idx_rgm_user ON reading_group_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_bgs_group ON book_group_shares(group_id);
+
+CREATE TABLE IF NOT EXISTS audiobook_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL,
+    chapter_index INTEGER NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    storage_driver TEXT NOT NULL DEFAULT 'local',
+    audio_path TEXT NOT NULL,
+    audio_mime TEXT NOT NULL DEFAULT 'audio/mp4',
+    audio_filename TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    srt_path TEXT NOT NULL DEFAULT '',
+    sync_path TEXT NOT NULL DEFAULT '',
+    sync_mode TEXT NOT NULL DEFAULT 'estimated',
+    cue_count INTEGER NOT NULL DEFAULT 0,
+    match_ratio REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(book_id, chapter_index),
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_audiobook_tracks_book ON audiobook_tracks(book_id, sort_order, chapter_index);

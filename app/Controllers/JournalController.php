@@ -72,11 +72,11 @@ final class JournalController
         $bStmt->execute([$uid]);
         $bookStats = $bStmt->fetch() ?: ['finished_books' => 0, 'reading_books' => 0];
 
-        // Medianes persönliches WPM aus realistischen Sitzungen (60..650 WPM)
+        // Medianes persönliches WPM aus realistischen Lese-Sitzungen (60..650 WPM, ohne Hörbuch)
         $wpmStmt = $pdo->prepare(
-            'SELECT wpm FROM reading_sessions
-             WHERE user_id = ? AND wpm BETWEEN 60 AND 650 AND duration_sec >= 25
-             ORDER BY id DESC LIMIT 40'
+            "SELECT wpm FROM reading_sessions
+             WHERE user_id = ? AND mode = 'read' AND wpm BETWEEN 60 AND 650 AND duration_sec >= 25
+             ORDER BY id DESC LIMIT 40"
         );
         $wpmStmt->execute([$uid]);
         $wpms = array_map('intval', $wpmStmt->fetchAll(\PDO::FETCH_COLUMN));
@@ -91,9 +91,9 @@ final class JournalController
             $medianWpm = max(80, min(600, (int)$user['preferences']['personal_wpm']));
         }
 
-        // Letzte 20 Lese-Sitzungen mit Buchinfos
+        // Letzte 20 Lese- & Hör-Sitzungen mit Buchinfos
         $recStmt = $pdo->prepare(
-            'SELECT rs.id, rs.book_id, rs.date_key, rs.duration_sec, rs.words_read, rs.wpm, rs.started_at, rs.ended_at,
+            'SELECT rs.id, rs.book_id, rs.date_key, rs.duration_sec, rs.words_read, rs.wpm, rs.mode, rs.started_at, rs.ended_at,
                     b.title AS book_title, b.author AS book_author
              FROM reading_sessions rs
              JOIN books b ON b.id = rs.book_id
@@ -113,6 +113,7 @@ final class JournalController
                 'duration_sec' => (int)$row['duration_sec'],
                 'words_read' => (int)$row['words_read'],
                 'wpm' => (int)$row['wpm'],
+                'mode' => (string)($row['mode'] ?? 'read'),
                 'started_at' => (string)$row['started_at'],
                 'ended_at' => (string)$row['ended_at'],
             ];

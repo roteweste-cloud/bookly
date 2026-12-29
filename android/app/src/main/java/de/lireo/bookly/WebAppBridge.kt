@@ -11,6 +11,7 @@ class WebAppBridge(
     private val onSetKeepScreenOn: (enabled: Boolean) -> Unit,
     private val onHapticTick: (strength: Int) -> Unit,
     private val onSetAutoBrightness: (enabled: Boolean) -> Unit,
+    private val onSetAudioPlaybackState: (jsonState: String) -> Unit,
     private val lightSensorAvailable: () -> Boolean,
     private val systemDark: () -> Boolean
 ) {
@@ -64,5 +65,10 @@ class WebAppBridge(
     @JavascriptInterface
     fun hapticTick(strength: Int) {
         onHapticTick(strength)
+    }
+
+    @JavascriptInterface
+    fun setAudioPlaybackState(jsonState: String) {
+        onSetAudioPlaybackState(jsonState)
     }
 }

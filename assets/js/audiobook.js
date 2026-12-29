@@ -15,6 +15,9 @@ import { fetchSyncDataCached, resolvePlayableAudioUrl } from './audiobook-offlin
 
 const SPEED_OPTIONS = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
 
+// Modul-Singleton: stellt sicher, dass niemals zwei Hörbuch-Audio-Instanzen gleichzeitig laufen können
+let activeAudiobookController = null;
+
 export function createAudiobookController({
     book,
     bookId,
@@ -43,6 +46,11 @@ export function createAudiobookController({
     getSleepLabel,
     onToggleVolumeKeyPaging,
 }) {
+    if (activeAudiobookController) {
+        try { activeAudiobookController.destroy(); } catch { /* ignore */ }
+        activeAudiobookController = null;
+    }
+
     const trackByChapter = new Map();
     const sortedTracks = [...(tracks || [])].sort((a, b) => a.chapter_index - b.chapter_index);
     for (const t of sortedTracks) {
@@ -67,6 +75,8 @@ export function createAudiobookController({
     let currentRevokeUrl = null;
     let isSeekingScrubber = false;
     let isDestroyed = false;
+    let userPaused = false;
+    let loadSeq = 0;
     let lastProgressSaveMs = 0;
     let lastAndroidSyncMs = 0;
     let fadeTimer = null;
@@ -358,21 +368,29 @@ export function createAudiobookController({
 
     /* ---------- Audio-Steuerung ---------- */
     async function loadTrack(track, startTimeSec = 0, autoPlay = true) {
-        if (!track) return false;
+        if (isDestroyed || !track) return false;
+        const mySeq = ++loadSeq;
         clearTimeout(fadeTimer);
         audio.volume = 1;
+        if (autoPlay) userPaused = false;
 
         const sameTrack = activeTrack && Number(activeTrack.chapter_index) === Number(track.chapter_index) && audio.src;
         activeTrack = track;
         activeSyncData = await loadSyncForChapter(Number(track.chapter_index));
+        if (isDestroyed || mySeq !== loadSeq) return false;
         lastCueKey = '';
 
         if (!sameTrack) {
+            audio.pause();
             if (currentRevokeUrl) {
                 currentRevokeUrl();
                 currentRevokeUrl = null;
             }
             const resolved = await resolvePlayableAudioUrl(track.audio_url);
+            if (isDestroyed || mySeq !== loadSeq) {
+                if (resolved.revoke) resolved.revoke();
+                return false;
+            }
             currentRevokeUrl = resolved.revoke;
             audio.src = resolved.url;
             audio.playbackRate = playbackRate;
@@ -393,6 +411,7 @@ export function createAudiobookController({
                 audio.load();
                 setTimeout(finish, 4000);
             });
+            if (isDestroyed || mySeq !== loadSeq) return false;
         }
 
         const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (track.duration_sec || 0);
@@ -403,7 +422,7 @@ export function createAudiobookController({
         updateSentenceFromAudioTime(clamped, true);
         renderPlayerUi();
 
-        if (autoPlay) {
+        if (autoPlay && !userPaused) {
             await play();
         } else {
             syncMediaSession(true);
@@ -412,11 +431,16 @@ export function createAudiobookController({
     }
 
     async function play() {
-        if (!activeTrack) return;
+        if (isDestroyed || !activeTrack) return;
+        userPaused = false;
         clearTimeout(fadeTimer);
         audio.volume = 1;
         try {
             await audio.play();
+            if (isDestroyed || userPaused) {
+                audio.pause();
+                return;
+            }
             listenLastTickMs = Date.now();
             if (onToggleVolumeKeyPaging) onToggleVolumeKeyPaging(false);
             renderPlayerUi();
@@ -427,6 +451,9 @@ export function createAudiobookController({
     }
 
     function pause() {
+        userPaused = true;
+        loadSeq++;
+        clearTimeout(fadeTimer);
         audio.pause();
         flushListeningSession();
         pushProgress(true);
@@ -435,8 +462,9 @@ export function createAudiobookController({
         syncMediaSession(true);
     }
 
-    function togglePlay() {
-        if (!activeTrack) return;
+    function togglePlay(e) {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (isDestroyed || !activeTrack) return;
         if (audio.paused) play();
         else pause();
     }
@@ -494,6 +522,8 @@ export function createAudiobookController({
 
     /* ---------- Einstiegspunkte: Ab Satz / Ab aktueller Stelle / Vollbild ---------- */
     async function startFromPosition(chapterIndex, charOffset, { targetView = 'readalong', autoPlay = true, savedAudioTimeSec = null } = {}) {
+        if (isDestroyed) return false;
+        const startSeq = ++loadSeq;
         let track = getTrackForChapter(chapterIndex);
         let effectiveCh = chapterIndex;
         let effectiveOff = Math.max(0, charOffset || 0);
@@ -511,15 +541,18 @@ export function createAudiobookController({
 
         viewMode = targetView;
         autoFollow = true;
+        if (autoPlay) userPaused = false;
         shell.classList.toggle('has-audio-bar', viewMode === 'readalong');
         shell.classList.toggle('has-audio-full', viewMode === 'fullscreen');
 
         if (Number(getCurrentChapter()) !== effectiveCh) {
             await loadChapter(effectiveCh, effectiveOff, false);
+            if (isDestroyed || startSeq !== loadSeq) return false;
         }
 
         const domMap = ensureDomMapForCurrentChapter();
         const syncData = await loadSyncForChapter(effectiveCh);
+        if (isDestroyed || startSeq !== loadSeq) return false;
         const dur = Number(track.duration_sec) || Number(syncData?.duration_sec) || 0;
 
         let startSec = 0;
@@ -531,6 +564,7 @@ export function createAudiobookController({
         }
 
         await loadTrack(track, startSec, autoPlay);
+        if (isDestroyed) return false;
         renderPlayerUi();
         if (viewMode === 'readalong') {
             await followActiveSentenceNow(true);
@@ -962,6 +996,8 @@ export function createAudiobookController({
 
     function destroy() {
         isDestroyed = true;
+        userPaused = true;
+        loadSeq++;
         clearTimeout(fadeTimer);
         audio.pause();
         flushListeningSession();
@@ -969,9 +1005,13 @@ export function createAudiobookController({
             currentRevokeUrl();
             currentRevokeUrl = null;
         }
-        audio.src = '';
+        audio.removeAttribute('src');
+        try { audio.load(); } catch { /* ignore */ }
         clearSentenceOverlay();
         window.__booklyAudioCommand = null;
+        if (activeAudiobookController === apiHandle) {
+            activeAudiobookController = null;
+        }
         if (window.BooklyAndroid?.setAudioPlaybackState) {
             try {
                 window.BooklyAndroid.setAudioPlaybackState(JSON.stringify({ active: false, playing: false }));
@@ -982,7 +1022,7 @@ export function createAudiobookController({
         }
     }
 
-    return {
+    const apiHandle = {
         hasTracks: () => sortedTracks.length > 0,
         getTrackForChapter,
         getViewMode: () => viewMode,
@@ -1009,4 +1049,7 @@ export function createAudiobookController({
         flushListeningSession,
         destroy,
     };
+
+    activeAudiobookController = apiHandle;
+    return apiHandle;
 }

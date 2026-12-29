@@ -63,8 +63,10 @@ const FONT_MAP = {
 };
 
 let activeCleanup = null;
+let renderReaderSeq = 0;
 
 export function destroyReader() {
+    renderReaderSeq++;
     if (activeCleanup) {
         activeCleanup();
         activeCleanup = null;
@@ -73,6 +75,7 @@ export function destroyReader() {
 
 export async function renderReader(container, bookId, { shareToken = null, startAtMax = false, startChapter = null, startOffset = null, initialMode = 'read' } = {}) {
     destroyReader();
+    const myRenderSeq = ++renderReaderSeq;
 
     const isShared = Boolean(shareToken);
     const apiPrefix = isShared ? `/api/share/${encodeURIComponent(shareToken)}` : `/api/books/${bookId}`;
@@ -114,6 +117,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
         navigate('#/');
         return;
     }
+    if (myRenderSeq !== renderReaderSeq) return;
 
     const book = manifestRes.book;
     const manifest = manifestRes.manifest || { chapters: [], total_chars: 0 };
@@ -3146,6 +3150,7 @@ export async function renderReader(container, bookId, { shareToken = null, start
     }
 
     await loadChapter(currentChapter, pendingTargetOffset);
+    if (myRenderSeq !== renderReaderSeq || isDestroyed) return;
 
     if (audiobook && (initialMode === 'listen' || initialMode === 'readalong')) {
         const useSavedAudio = startChapter === null && startOffset === null && !startAtMax && (book.state.audio_time_sec || 0) > 0;

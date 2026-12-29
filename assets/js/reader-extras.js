@@ -108,7 +108,8 @@ export function maybeShowContextBridge({ slot, book, contentEl, currentOffset, h
 /* ---------- 3. Spoilerfreie „Im Buch“-Suche & On-Demand-Wörterbuch (#20) ---------- */
 export async function openLookupPopover({ slot, word, bookLang, apiPrefix, currentChapter, currentOffset, onJump }) {
     if (!slot || !word) return;
-    const cleanWord = word.trim().slice(0, 60);
+    const stripped = String(word).trim().replace(/^[„“”"«»‹›‘’'()[\].!?…,;:\s]+|[„“”"«»‹›‘’'()[\].!?…,;:\s]+$/g, '');
+    const cleanWord = (stripped || String(word).trim()).slice(0, 60);
     slot.innerHTML = `
         <div class="lookup-popover" id="r-lookup-pop">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">

@@ -68,30 +68,149 @@ function resolveBoundaryOffset(root, nodes, container, offset) {
     return -1;
 }
 
+const BLOCK_TAGS = new Set([
+    'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+    'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION',
+    'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+]);
+
+const NON_INLINE_CONTAINERS = new Set([
+    'ARTICLE', 'SECTION', 'DIV', 'MAIN', 'ASIDE', 'HEADER', 'FOOTER',
+    'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'COLGROUP',
+    'UL', 'OL', 'DL', 'FIGURE', 'SELECT',
+]);
+
+const WORD_CHAR_RE = /[\p{L}\p{N}_'\u2019-]/u;
+const TRAILING_PUNCT_RE = /^[.!?…,;:]/;
+const CLOSING_WRAP_RE = /^[”"»«›‹’')\]\u201C\u201D\u2019]/;
+const OPENING_WRAP_RE = /^[„“"«»‹›‘'(\[\u201E\u201C\u2018]/;
+const CLOSING_TO_OPENING = {
+    '\u201C': ['\u201E'],
+    '\u201D': ['\u201C'],
+    '"': ['"'],
+    '«': ['»'],
+    '»': ['«'],
+    '‹': ['›'],
+    '›': ['‹'],
+    '\u2018': ['\u201A'],
+    '\u2019': ['\u2018'],
+    ')': ['('],
+    ']': ['['],
+};
+
+function isInlineNode(n) {
+    if (!n) return false;
+    if (n.nodeType === 3) return /\S/.test(n.nodeValue || '');
+    if (n.nodeType !== 1) return false;
+    if (n.tagName === 'BR') return false;
+    if (typeof getComputedStyle === 'function') {
+        try {
+            const disp = getComputedStyle(n).display;
+            return disp.startsWith('inline') || disp === 'ruby' || disp === 'ruby-text';
+        } catch { /* fallback below */ }
+    }
+    return !BLOCK_TAGS.has(n.tagName);
+}
+
 /**
  * Prüft, ob ein reiner Whitespace-Ausschnitt strukturell/kollabierend ist (z. B. '\n' zwischen
  * </p> und <figure> oder <p>). Würde man ihn in <mark> wickeln, entstünde eine sichtbare Leerzeile!
  */
-function isCollapsibleWhitespace(textNode, slice) {
+export function isCollapsibleWhitespace(textNode, slice) {
     if (/\S/.test(slice)) return false;
     const parent = textNode.parentElement;
     if (!parent) return true;
-    const nonInlineContainers = new Set([
-        'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'COLGROUP',
-        'UL', 'OL', 'DL', 'FIGURE', 'SELECT',
-    ]);
-    if (nonInlineContainers.has(parent.tagName)) return true;
-
-    const isInlineNode = (n) => {
-        if (!n) return false;
-        if (n.nodeType === Node.TEXT_NODE) return /\S/.test(n.nodeValue || '');
-        if (n.nodeType !== Node.ELEMENT_NODE) return false;
-        if (n.tagName === 'BR') return false;
-        const disp = getComputedStyle(n).display;
-        return disp.startsWith('inline') || disp === 'ruby' || disp === 'ruby-text';
-    };
-
+    if (NON_INLINE_CONTAINERS.has(parent.tagName)) return true;
     return !isInlineNode(textNode.previousSibling) || !isInlineNode(textNode.nextSibling);
+}
+
+/**
+ * Bereinigt einen Teilbereich innerhalb eines einzelnen Textknotens, damit weder inter-block
+ * Whitespace noch abschließende Zeilenumbrüche/Leerzeichen am Absatzende markiert werden.
+ */
+export function trimTextNodeSlice(textNode, localStart, localEnd) {
+    const val = textNode?.nodeValue || '';
+    let s = Math.max(0, Math.min(val.length, localStart));
+    let e = Math.max(s, Math.min(val.length, localEnd));
+    if (e <= s) return null;
+
+    const rawSlice = val.slice(s, e);
+    if (isCollapsibleWhitespace(textNode, rawSlice)) return null;
+
+    if (s === 0 && !isInlineNode(textNode.previousSibling)) {
+        while (s < e && /\s/.test(val[s])) s++;
+    }
+    if (e === val.length && !isInlineNode(textNode.nextSibling)) {
+        while (e > s && /\s/.test(val[e - 1])) e--;
+    }
+    // Abschließende Zeilenumbrüche innerhalb eines Textknotens nie mitmarkieren
+    while (e > s && (val[e - 1] === '\n' || val[e - 1] === '\r')) e--;
+    while (s < e && (val[s] === '\n' || val[s] === '\r')) s++;
+
+    if (e <= s) return null;
+    if (isCollapsibleWhitespace(textNode, val.slice(s, e))) return null;
+    return { localStart: s, localEnd: e };
+}
+
+/**
+ * Erweitert einen Zeichenbereich [start, end) sauber um direkt anliegende Satzzeichen am Ende
+ * (z. B. . ! ? … , ; : und schließende Anführungszeichen/Klammern) und balanciert bei Bedarf
+ * direkt vor dem Start stehende öffnende Anführungszeichen/Klammern.
+ */
+export function snapRangeToPunctuation(fullText, start, end) {
+    if (!fullText) return { start: 0, end: 0 };
+    const trimmed = trimCharRange(fullText, start, end);
+    let s = trimmed.start;
+    let e = trimmed.end;
+    if (e <= s) return { start: s, end: e };
+
+    // Direkt anliegende Satzzeichen & schließende Anführungszeichen/Klammern am Ende mitnehmen
+    while (e < fullText.length) {
+        const ch = fullText[e];
+        if (TRAILING_PUNCT_RE.test(ch)) {
+            e++;
+            continue;
+        }
+        if (CLOSING_WRAP_RE.test(ch)) {
+            const nextCh = e + 1 < fullText.length ? fullText[e + 1] : '';
+            if (!nextCh || !WORD_CHAR_RE.test(nextCh)) {
+                e++;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Passendes öffnendes Anführungszeichen / Klammer unmittelbar vor dem Start balancieren
+    while (s > 0) {
+        const prev = fullText[s - 1];
+        const slice = fullText.slice(s, e);
+        let matched = false;
+        for (let i = slice.length - 1; i >= 0; i--) {
+            const ch = slice[i];
+            if (!CLOSING_WRAP_RE.test(ch)) {
+                if (TRAILING_PUNCT_RE.test(ch)) continue;
+                break;
+            }
+            const openers = CLOSING_TO_OPENING[ch];
+            if (openers && openers.includes(prev)) {
+                const closeCount = slice.split(ch).length - 1;
+                const openCount = prev === ch ? closeCount : (slice.split(prev).length - 1);
+                if (prev === ch ? (closeCount % 2 === 1) : (closeCount > openCount)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            s--;
+        } else {
+            break;
+        }
+    }
+
+    return { start: s, end: e };
 }
 
 /**
@@ -116,7 +235,7 @@ export function selectionToAnchor(root, selection) {
         endOffset = idx + raw.length;
     }
 
-    const trimmed = trimCharRange(fullText, startOffset, endOffset);
+    const trimmed = snapRangeToPunctuation(fullText, startOffset, endOffset);
     if (trimmed.end <= trimmed.start) return null;
 
     const quote = fullText.slice(trimmed.start, trimmed.end);
@@ -196,13 +315,12 @@ export function wrapTextRange(root, start, end, { className = 'bookly-hl', attrs
     // Rückwärts iterieren, damit Split-Operationen frühere Offsets nicht verschieben
     for (let i = affected.length - 1; i >= 0; i--) {
         const item = affected[i];
-        const localStart = Math.max(0, trimmed.start - item.start);
-        const localEnd = Math.min(item.node.nodeValue.length, trimmed.end - item.start);
-        if (localEnd <= localStart) continue;
+        const rawLocalStart = Math.max(0, trimmed.start - item.start);
+        const rawLocalEnd = Math.min(item.node.nodeValue.length, trimmed.end - item.start);
+        const cleanSlice = trimTextNodeSlice(item.node, rawLocalStart, rawLocalEnd);
+        if (!cleanSlice) continue;
 
-        const slice = item.node.nodeValue.slice(localStart, localEnd);
-        if (isCollapsibleWhitespace(item.node, slice)) continue;
-
+        const { localStart, localEnd } = cleanSlice;
         let targetNode = item.node;
         if (localEnd < targetNode.nodeValue.length) {
             targetNode.splitText(localEnd);
@@ -499,7 +617,7 @@ export function charOffsetFromPoint(root, clientX, clientY, viewportRect = null)
                 hitOff = p.offset;
             }
         }
-        if (hitNode) {
+        if (hitNode && /\S/.test(hitNode.nodeValue || '')) {
             const found = nodes.find(n => n.node === hitNode);
             if (found) {
                 // Geometrie-Check: Blink liefert bei CSS-Multi-Column + translateX auf Folgeseiten teils
@@ -514,8 +632,10 @@ export function charOffsetFromPoint(root, clientX, clientY, viewportRect = null)
                     if (hr && (hr.width > 0 || hr.height > 0)) {
                         const dx = clientX < hr.left ? hr.left - clientX : (clientX > hr.right ? clientX - hr.right : 0);
                         const dy = clientY < hr.top ? hr.top - clientY : (clientY > hr.bottom ? clientY - hr.bottom : 0);
-                        if (dx <= 44 && dy <= 44) {
-                            return Math.max(0, Math.min(fullText.length - 1, found.start + hitOff));
+                        const vpCheck = viewportRect || root.getBoundingClientRect();
+                        const inVp = hr.right >= vpCheck.left - 4 && hr.left <= vpCheck.right + 4 && hr.bottom >= vpCheck.top - 4 && hr.top <= vpCheck.bottom + 4;
+                        if (inVp && dx <= 44 && dy <= 44) {
+                            return Math.max(0, Math.min(fullText.length - 1, found.start + idx));
                         }
                     }
                 }
@@ -557,6 +677,9 @@ export function charOffsetFromPoint(root, clientX, clientY, viewportRect = null)
             range.setEnd(item.node, i + 1);
             const r = range.getBoundingClientRect();
             if (!r || (r.width === 0 && r.height === 0)) continue;
+            if (r.right < vp.left - 4 || r.left > vp.right + 4 || r.bottom < vp.top - 4 || r.top > vp.bottom + 4) {
+                continue;
+            }
             const cx = r.left + r.width / 2;
             const cy = r.top + r.height / 2;
             const dy = Math.abs(clientY - cy);
@@ -574,45 +697,146 @@ export function charOffsetFromPoint(root, clientX, clientY, viewportRect = null)
 }
 
 /**
- * Erweitert einen Zeichen-Offset auf vollständige Wortgrenzen (Unicode-fähig).
+ * Ermittelt den ersten und letzten sichtbaren Nicht-Whitespace-Zeichen-Offset auf der
+ * aktuell im Viewport sichtbaren Seite (für nahtloses Rand-Blättern beim Markieren).
+ */
+export function findVisiblePageCharBounds(root, viewportRect) {
+    const { nodes } = collectTextNodes(root);
+    if (nodes.length === 0 || !viewportRect) return null;
+
+    const range = document.createRange();
+    const visibleNodes = [];
+    for (const item of nodes) {
+        if (!/\S/.test(item.node.nodeValue || '')) continue;
+        range.selectNodeContents(item.node);
+        const r = range.getBoundingClientRect();
+        if (!r || (r.width === 0 && r.height === 0)) continue;
+        if (r.right < viewportRect.left - 2 || r.left > viewportRect.right + 2 || r.bottom < viewportRect.top - 2 || r.top > viewportRect.bottom + 2) {
+            continue;
+        }
+        visibleNodes.push(item);
+    }
+    if (visibleNodes.length === 0) return null;
+
+    const isCharVisible = (node, i) => {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const r = range.getBoundingClientRect();
+        if (!r || (r.width === 0 && r.height === 0)) return false;
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        return cx >= viewportRect.left - 2 && cx <= viewportRect.right + 2
+            && cy >= viewportRect.top - 2 && cy <= viewportRect.bottom + 2;
+    };
+
+    let first = null;
+    for (const item of visibleNodes) {
+        const val = item.node.nodeValue || '';
+        for (let i = 0; i < val.length; i++) {
+            if (/\s/.test(val[i])) continue;
+            if (isCharVisible(item.node, i)) {
+                first = item.start + i;
+                break;
+            }
+        }
+        if (first !== null) break;
+    }
+
+    let last = null;
+    for (let nIdx = visibleNodes.length - 1; nIdx >= 0; nIdx--) {
+        const item = visibleNodes[nIdx];
+        const val = item.node.nodeValue || '';
+        for (let i = val.length - 1; i >= 0; i--) {
+            if (/\s/.test(val[i])) continue;
+            if (isCharVisible(item.node, i)) {
+                last = item.start + i;
+                break;
+            }
+        }
+        if (last !== null) break;
+    }
+
+    if (first === null || last === null || last < first) return null;
+    return { first, last };
+}
+
+/**
+ * Erweitert einen Zeichen-Offset auf vollständige Wortgrenzen inkl. direkt anliegender Satzzeichen.
  */
 export function expandOffsetToWord(fullText, offset) {
     if (!fullText || fullText.length === 0) return { start: 0, end: 0 };
     let idx = Math.max(0, Math.min(fullText.length - 1, offset));
-    const isWordChar = (ch) => /[\p{L}\p{N}_'-]/u.test(ch);
 
-    if (!isWordChar(fullText[idx])) {
-        if (idx > 0 && isWordChar(fullText[idx - 1])) idx--;
-        else if (idx + 1 < fullText.length && isWordChar(fullText[idx + 1])) idx++;
-        else return { start: idx, end: Math.min(fullText.length, idx + 1) };
+    // Reine Whitespace-Treffer (z. B. am Absatzende) auf das nächste sichtbare Zeichen snappen
+    if (/\s/.test(fullText[idx])) {
+        let found = -1;
+        for (let i = idx - 1; i >= Math.max(0, idx - 16); i--) {
+            if (fullText[i] === '\n' || fullText[i] === '\r') break;
+            if (!/\s/.test(fullText[i])) { found = i; break; }
+        }
+        if (found < 0) {
+            for (let i = idx + 1; i < Math.min(fullText.length, idx + 16); i++) {
+                if (!/\s/.test(fullText[i])) { found = i; break; }
+            }
+        }
+        if (found < 0) {
+            for (let i = idx - 1; i >= 0; i--) {
+                if (!/\s/.test(fullText[i])) { found = i; break; }
+            }
+        }
+        if (found < 0) return { start: 0, end: 0 };
+        idx = found;
     }
 
     let start = idx;
     let end = idx + 1;
-    while (start > 0 && isWordChar(fullText[start - 1])) start--;
-    while (end < fullText.length && isWordChar(fullText[end])) end++;
-    return { start, end };
+
+    if (WORD_CHAR_RE.test(fullText[idx])) {
+        while (start > 0 && WORD_CHAR_RE.test(fullText[start - 1])) start--;
+        while (end < fullText.length && WORD_CHAR_RE.test(fullText[end])) end++;
+    } else if (TRAILING_PUNCT_RE.test(fullText[idx]) || CLOSING_WRAP_RE.test(fullText[idx])) {
+        let w = idx;
+        while (w > 0 && !WORD_CHAR_RE.test(fullText[w]) && !/\s/.test(fullText[w])) w--;
+        if (WORD_CHAR_RE.test(fullText[w])) {
+            start = w;
+            end = w + 1;
+            while (start > 0 && WORD_CHAR_RE.test(fullText[start - 1])) start--;
+            while (end < fullText.length && WORD_CHAR_RE.test(fullText[end])) end++;
+        }
+    } else if (OPENING_WRAP_RE.test(fullText[idx])) {
+        if (idx + 1 < fullText.length && WORD_CHAR_RE.test(fullText[idx + 1])) {
+            end = idx + 2;
+            while (end < fullText.length && WORD_CHAR_RE.test(fullText[end])) end++;
+        }
+    }
+
+    return snapRangeToPunctuation(fullText, start, end);
 }
 
 /**
- * Liefert alle sichtbaren Zeilen-Rechtecke (DOMRect[]) für einen Zeichenbereich [start, end).
+ * Liefert alle sichtbaren Zeilen-Rechtecke (DOMRect[]) für einen Zeichenbereich [start, end),
+ * bereinigt um kollabierenden/abschließenden Whitespace (nie Leerzeilen unter Absätzen).
  */
 export function getClientRectsForCharRange(root, startOffset, endOffset) {
-    const start = Math.min(startOffset, endOffset);
-    const end = Math.max(startOffset, endOffset);
+    const rawStart = Math.min(startOffset, endOffset);
+    const rawEnd = Math.max(startOffset, endOffset);
+    if (rawEnd <= rawStart) return [];
+
+    const { nodes, fullText } = collectTextNodes(root);
+    const { start, end } = trimCharRange(fullText, rawStart, rawEnd);
     if (end <= start) return [];
 
-    const { nodes } = collectTextNodes(root);
     const rects = [];
     const range = document.createRange();
 
     for (const item of nodes) {
         if (item.end <= start || item.start >= end) continue;
-        const localStart = Math.max(0, start - item.start);
-        const localEnd = Math.min(item.node.nodeValue.length, end - item.start);
-        if (localEnd <= localStart) continue;
-        range.setStart(item.node, localStart);
-        range.setEnd(item.node, localEnd);
+        const rawLocalStart = Math.max(0, start - item.start);
+        const rawLocalEnd = Math.min(item.node.nodeValue.length, end - item.start);
+        const cleanSlice = trimTextNodeSlice(item.node, rawLocalStart, rawLocalEnd);
+        if (!cleanSlice) continue;
+        range.setStart(item.node, cleanSlice.localStart);
+        range.setEnd(item.node, cleanSlice.localEnd);
         for (const r of Array.from(range.getClientRects())) {
             if (r.width > 0.5 && r.height > 0.5) {
                 rects.push(r);
@@ -630,7 +854,7 @@ export function anchorFromCharRange(root, startOffset, endOffset) {
     const rawEnd = Math.max(startOffset, endOffset);
     if (rawEnd <= rawStart) return null;
     const { fullText } = collectTextNodes(root);
-    const { start, end } = trimCharRange(fullText, rawStart, rawEnd);
+    const { start, end } = snapRangeToPunctuation(fullText, rawStart, rawEnd);
     if (end <= start) return null;
     const quote = fullText.slice(start, end);
     return {

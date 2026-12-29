@@ -33,6 +33,8 @@ class AmbientBrightnessController(private val activity: Activity) : SensorEventL
     private var enabled = false
     private var resumed = false
     private var listening = false
+    private var userOverrode = false
+    private var lastRawSystemBrightness: Int? = null
 
     private var latestLux: Float? = null
     private var smoothedLux = 0f
@@ -52,19 +54,43 @@ class AmbientBrightnessController(private val activity: Activity) : SensorEventL
     }
 
     fun setEnabled(value: Boolean) {
-        if (enabled == value) return
-        enabled = value
+        if (!value) {
+            enabled = false
+            userOverrode = false
+            lastRawSystemBrightness = null
+            update()
+            animator?.cancel()
+            animator = null
+            targetBrightness = NO_OVERRIDE
+            applyBrightness(NO_OVERRIDE)
+            return
+        }
+        if (enabled) return
+        enabled = true
+        userOverrode = false
+        lastRawSystemBrightness = rawSystemBrightness()
         update()
-        if (!value) fadeTo(NO_OVERRIDE)
     }
 
     fun onResume() {
         resumed = true
+        if (!enabled) {
+            animator?.cancel()
+            animator = null
+            targetBrightness = NO_OVERRIDE
+            applyBrightness(NO_OVERRIDE)
+        }
         update()
     }
 
     fun onPause() {
         resumed = false
+        animator?.cancel()
+        animator = null
+        if (!enabled) {
+            targetBrightness = NO_OVERRIDE
+            applyBrightness(NO_OVERRIDE)
+        }
         update()
     }
 
@@ -96,6 +122,22 @@ class AmbientBrightnessController(private val activity: Activity) : SensorEventL
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     private fun evaluate() {
+        if (!enabled || userOverrode) return
+
+        // Dreht der Nutzer die Systemhelligkeit während einer Abdunklung manuell hoch,
+        // übernimmt sofort wieder Android ohne Gegenregeln.
+        val rawNow = rawSystemBrightness()
+        val prevRaw = lastRawSystemBrightness
+        if (targetBrightness != NO_OVERRIDE && prevRaw != null && rawNow > prevRaw + 2) {
+            userOverrode = true
+            animator?.cancel()
+            animator = null
+            targetBrightness = NO_OVERRIDE
+            applyBrightness(NO_OVERRIDE)
+            return
+        }
+        lastRawSystemBrightness = rawNow
+
         // Manche Sensoren melden nur Änderungen, daher wird im festen Takt geglättet.
         val lux = latestLux ?: return
         smoothedLux += SMOOTHING * (lux - smoothedLux)
@@ -142,9 +184,11 @@ class AmbientBrightnessController(private val activity: Activity) : SensorEventL
         return minOf(cap, systemBrightness())
     }
 
+    private fun rawSystemBrightness(): Int =
+        Settings.System.getInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+
     private fun systemBrightness(): Float {
-        val raw = Settings.System.getInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-        return (raw / 255f).coerceIn(MIN_BRIGHTNESS, 1f)
+        return (rawSystemBrightness() / 255f).coerceIn(MIN_BRIGHTNESS, 1f)
     }
 
     private fun fadeTo(target: Float) {

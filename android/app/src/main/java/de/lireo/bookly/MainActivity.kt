@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isImmersive = false
+    private var lastSafeTopDp = -1
+    private var lastSafeBottomDp = -1
     private var volumeKeyPagingEnabled = false
     private var audiobookActive = false
     private var notificationPermRequested = false
@@ -355,16 +357,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupEdgeToEdgeInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             if (isImmersive) {
                 view.setPadding(0, 0, 0, 0)
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val topDp = (cutout.top / density).toInt()
+                val bottomDp = (cutout.bottom / density).toInt()
+                syncWebSafeAreaInsets(topDp, bottomDp)
             } else {
                 val bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
                 )
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                syncWebSafeAreaInsets(0, 0)
             }
             insets
         }
+    }
+
+    private fun syncWebSafeAreaInsets(topDp: Int, bottomDp: Int) {
+        if (topDp == lastSafeTopDp && bottomDp == lastSafeBottomDp) return
+        lastSafeTopDp = topDp
+        lastSafeBottomDp = bottomDp
+        webView.evaluateJavascript(
+            "(function(){ var s = document.documentElement.style; s.setProperty('--bookly-safe-top','${topDp}px'); s.setProperty('--bookly-safe-bottom','${bottomDp}px'); })()",
+            null
+        )
     }
 
     private fun applySystemBars(colorHex: String, isDark: Boolean) {

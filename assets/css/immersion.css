@@ -226,7 +226,7 @@
 .reader-scrubber-wrap {
     flex: 1;
     max-width: 340px;
-    height: 24px;
+    height: 36px;
     display: flex;
     align-items: center;
     cursor: pointer;
@@ -309,10 +309,10 @@
 .silk-bookmark-btn {
     position: absolute;
     top: 0;
-    right: 22px;
+    right: 16px;
     z-index: 16;
-    width: 28px;
-    height: 42px;
+    width: 40px;
+    height: 48px;
     border: none;
     background: transparent;
     cursor: pointer;
@@ -321,6 +321,9 @@
     justify-content: center;
     opacity: 0.35;
     transition: opacity 0.2s ease, transform 0.22s ease;
+}
+.reader-shell.zen-mode .silk-bookmark-btn {
+    top: var(--bookly-safe-top, env(safe-area-inset-top, 0px));
 }
 .silk-bookmark-btn:hover,
 .silk-bookmark-btn.is-active {
@@ -341,23 +344,35 @@
 
 .thumb-return-pill {
     position: fixed;
-    bottom: 58px;
+    bottom: calc(62px + var(--bookly-safe-bottom, env(safe-area-inset-bottom, 0px)));
     left: 50%;
     transform: translateX(-50%);
     z-index: 34;
-    padding: 7px 14px;
+    min-height: 40px;
+    padding: 8px 16px;
     border-radius: 999px;
     border: 1px solid var(--r-border);
     background: color-mix(in srgb, var(--r-page) 94%, transparent);
     backdrop-filter: blur(8px);
     color: var(--r-ink);
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 500;
     box-shadow: var(--shadow-sm);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    opacity: 1;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    animation: toastIn 0.2s ease;
+}
+.reader-shell.zen-mode:not(.zen-peek) .thumb-return-pill {
+    bottom: calc(22px + var(--bookly-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+.thumb-return-pill.is-fading {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+    pointer-events: none;
 }
 
 /* ---------- „Wo war ich?“-Kontextbrücke (#2) ---------- */
